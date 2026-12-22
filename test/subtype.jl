@@ -3881,6 +3881,33 @@ end
     end
 end
 
+@testset "obviously_disjoint with a union as typevar bound" begin
+    A = Ref{T} where T<:Union{Char, Number}
+    B = Ref{Union{Missing, UInt8, S}} where S
+    for (a, b) in Any[
+            (A, B),
+            (Ref{T} where {R<:Union{Char, Number}, T<:R}, B),
+            (Ref{T} where T<:Union{Char, Int8}, Ref{Union{Integer, S}} where S),
+            (Tuple{A}, Tuple{Vararg{B}}),
+            # Only the first slot constrains T to lie below Union{Char, Number}.
+            (Tuple{Ref{T}, Ref{T}} where T, Tuple{A, B}),
+            (Tuple{Type{T} where Int<:T<:Base.BitInteger, Int}, Tuple{Type{Union{Bool, S}}, Any} where S)]
+        @test typeintersect(a, b) === Union{}
+        @test typeintersect(b, a) === Union{}
+    end
+    # Both vararg tails can be empty.
+    @test typeintersect(Tuple{Vararg{A}}, Tuple{Vararg{B}}) === Tuple{}
+    @test typeintersect(Tuple{Vararg{B}}, Tuple{Vararg{A}}) === Tuple{}
+    # Different union members can be covered by different parts of the bound.
+    for (a, b, witness) in Any[
+            (A, Ref{Union{UInt8, S}} where S, Ref{Union{UInt8, Char}}),
+            (A, Ref{Union{UInt8, Char, S}} where S, Ref{Union{UInt8, Char}}),
+            (Ref{T} where T<:Union{Int, AbstractVector}, Ref{Vector{S}} where S, Ref{Vector{Int}})]
+        @test witness <: typeintersect(a, b)
+        @test witness <: typeintersect(b, a)
+    end
+end
+
 struct Q61645{T,S} end
 @testset "intersection typevar with a typevar upper bound" begin
     let X = Ref{Tuple{Type{Q61645{T}},T}} where T,
