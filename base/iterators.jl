@@ -21,7 +21,7 @@ using .Core
 using Core: @doc
 
 using Base:
-    cld, resize!, IndexCartesian, Checked
+    cld, resize!, push!, pop!, empty!, isempty, IndexCartesian, Checked
 using .Checked: checked_mul
 
 import Base:
@@ -33,7 +33,7 @@ import Base:
     popfirst!, isdone, peek, intersect
 
 export enumerate, zip, rest, countfrom, take, drop, takewhile, dropwhile, cycle, repeated, product, flatten, flatmap, partition, nth, findeach
-public accumulate, filter, map, peel, reverse, Reverse, Stateful
+public accumulate, bfs, dfs, filter, map, peel, reverse, Reverse, Stateful
 
 """
     Iterators.map(f, iterators...)
@@ -1817,5 +1817,279 @@ julia> map(fifth_element, ("Willis", "Jovovich", "Oldman"))
 ```
 """
 nth(n::Integer) = Base.Fix2(nth, n)
+
+struct DepthFirst{order, F, T, V}
+    children::F
+    root::T
+    visited::V
+end
+
+struct BreadthFirst{F, T, V}
+    children::F
+    root::T
+    visited::V
+end
+
+const TreeTraversal = Union{DepthFirst, BreadthFirst}
+
+IteratorSize(::Type{<:DepthFirst}) = SizeUnknown()
+IteratorEltype(::Type{<:DepthFirst}) = EltypeUnknown()
+IteratorSize(::Type{<:BreadthFirst}) = SizeUnknown()
+IteratorEltype(::Type{<:BreadthFirst}) = EltypeUnknown()
+
+struct TreeLevel{N, R}
+    node::N
+    rest::R
+end
+
+struct DepthFirstState{N, L, R}
+    node::N
+    rest::R
+    stack::Vector{TreeLevel{L, R}}
+end
+
+struct BreadthFirstState{N, R}
+    level::Vector{N}
+    next::Vector{N}
+    i::Int
+    rest::R
+end
+
+isdone(t::TreeTraversal) = t.visited !== nothing && t.root in t.visited
+isdone(t::DepthFirst{:leaves}) = t.visited !== nothing && t.root in t.visited ? true : missing
+isdone(::DepthFirst{order}, ::Nothing) where {order} = order === :pre ? missing : true
+isdone(::DepthFirst{:post}, ::DepthFirstState) = false
+
+_visit!(::Nothing, node) = true
+function _visit!(visited, node)
+    node in visited && return false
+    push!(visited, node)
+    return true
+end
+
+"""
+    Iterators.dfs(children, root; order = :pre, visited = nothing)
+
+Return a lazy depth-first traversal of the tree rooted at `root`, where
+`children(node)` returns its children. `order = :pre` yields nodes before
+their descendants, `:post` after them, and `:leaves` only childless nodes.
+Siblings follow `children` order.
+
+`visited` may be any container supporting `in` and `push!`; it records nodes
+and skips those already present and their subtrees. Use it for graphs:
+otherwise shared nodes repeat and cycles do not terminate. Because iteration
+mutates `visited`, a traversal using one should be consumed only once; the
+set may be pre-seeded or shared.
+
+With `visited`, checking `isempty` before iterating does not record any nodes,
+except for `:leaves`, which may have to search for one. Wrap such a traversal in
+[`Iterators.Stateful`](@ref) to keep the leaf found by the check.
+
+Iteration states are mutable: once a traversal is partly consumed, its remainder,
+such as the tail from [`Iterators.peel`](@ref) or `a, rest... = itr`, can be
+iterated only once.
+
+`children` is called lazily and its iterator advanced one element at a time:
+with `:pre` not until after the node has been yielded. `:post` and `:leaves`
+require finite child iterators.
+
+The depth of the tree is not limited by the call stack.
+
+Traversal is fastest when the return type of `children` can be inferred. If nodes
+have mutable fields that may be `nothing`, read them into local variables before
+checking them, as in the last example below.
+
+See also: [`Iterators.bfs`](@ref).
+
+!!! compat "Julia 1.15"
+    This function requires at least Julia 1.15.
+
+# Examples
+```jldoctest
+julia> collect(Iterators.dfs(n -> n < 3 ? (2n, 2n + 1) : (), 1))
+5-element Vector{Int64}:
+ 1
+ 2
+ 4
+ 5
+ 3
+
+julia> graph = Dict(:a => [:b, :c], :b => [:d], :c => [:d], :d => Symbol[]);
+
+julia> collect(Iterators.dfs(n -> graph[n], :a; visited = Set{Symbol}()))
+4-element Vector{Symbol}:
+ :a
+ :b
+ :d
+ :c
+
+julia> leaves = Iterators.Stateful(Iterators.dfs(n -> graph[n], :a; order = :leaves, visited = Set{Symbol}()));
+
+julia> isempty(leaves)
+false
+
+julia> collect(leaves)
+1-element Vector{Symbol}:
+ :d
+
+julia> mutable struct Node
+           value::Int
+           left::Union{Nothing, Node}
+           right::Union{Nothing, Node}
+       end
+
+julia> function children(node)
+           (; left, right) = node
+           left === nothing && return right === nothing ? () : (right,)
+           return right === nothing ? (left,) : (left, right)
+       end;
+
+julia> tree = Node(4, Node(2, nothing, nothing), Node(6, Node(5, nothing, nothing), nothing));
+
+julia> [node.value for node in Iterators.dfs(children, tree)]
+4-element Vector{Int64}:
+ 4
+ 2
+ 6
+ 5
+```
+"""
+function dfs(children, root; order::Symbol = :pre, visited = nothing)
+    order === :pre || order === :post || order === :leaves ||
+        throw(ArgumentError(LazyString("`order` must be `:pre`, `:post` or `:leaves`, got `:", order, "`")))
+    return DepthFirst{order, typeof(children), typeof(root), typeof(visited)}(children, root, visited)
+end
+
+"""
+    Iterators.bfs(children, root; visited = nothing)
+
+Return a lazy breadth-first (level-order) traversal of the tree rooted at
+`root`. See [`Iterators.dfs`](@ref) for `children`, `visited`, and laziness.
+
+!!! compat "Julia 1.15"
+    This function requires at least Julia 1.15.
+
+# Examples
+```jldoctest
+julia> collect(Iterators.bfs(n -> n < 3 ? (2n, 2n + 1) : (), 1))
+5-element Vector{Int64}:
+ 1
+ 2
+ 3
+ 4
+ 5
+```
+"""
+bfs(children, root; visited = nothing) = BreadthFirst(children, root, visited)
+
+@inline _peel_children(t::TreeTraversal, node) = peel(t.children(node))
+
+function _slot_types(t::TreeTraversal)
+    T, N = typeof(t), typeof(t.root)
+    N = Union{N, _child_types(T, N)[1]}
+    C, R = _child_types(T, N)
+    C <: N && return N, R
+    return Any, _child_types(T, Any)[2]
+end
+function _child_types(T::Type, N::Type)
+    y = Base._return_type(_peel_children, Tuple{T, N})
+    y <: Nothing && return Union{}, Union{}
+    R = Base._return_type(_peeled_rest, Tuple{y})
+    R <: Union{} && return Any, Any
+    C = Base._return_type(_peeled_child, Tuple{y})
+    z = Base._return_type(peel, Tuple{R})
+    z <: Nothing && return C, R
+    Base._return_type(_peeled_rest, Tuple{z}) <: R || return Any, Any
+    return Union{C, Base._return_type(_peeled_child, Tuple{z})}, R
+end
+_peeled_child((child, _)::Tuple{Any, Any}) = child
+_peeled_rest((_, rest)::Tuple{Any, Any}) = rest
+
+function _state_type(t::DepthFirst{order}) where {order}
+    N, R = _slot_types(t)
+    return DepthFirstState{order === :leaves ? Nothing : N, order === :post ? N : Nothing, R}
+end
+
+_parent(::DepthFirst{:post}, node) = node
+_parent(::DepthFirst, node) = nothing
+_exhausted(rest) = false
+_exhausted(rest::Rest{<:Tuple, Int}) = rest.st > length(rest.itr)
+
+@inline function iterate(t::DepthFirst{order}) where {order}
+    _visit!(t.visited, t.root) || return nothing
+    order === :pre && return t.root, nothing
+    y = _peel_children(t, t.root)
+    y === nothing && return t.root, nothing
+    return _advance(t, _state_type(t), _parent(t, t.root), nothing, y)
+end
+@inline function iterate(t::DepthFirst{order}, ::Nothing) where {order}
+    order === :pre || return nothing
+    y = _peel_children(t, t.root)
+    y === nothing && return nothing
+    return _advance(t, _state_type(t), nothing, nothing, y)
+end
+@inline function iterate(t::DepthFirst{order}, s::DepthFirstState{N, L, R}) where {order, N, L, R}
+    if order === :pre
+        y = _peel_children(t, s.node)
+        if y !== nothing
+            _exhausted(s.rest) || push!(s.stack, TreeLevel{L, R}(nothing, s.rest))
+            return _advance(t, typeof(s), nothing, s.stack, y)
+        end
+    end
+    return _advance(t, typeof(s), _parent(t, s.node), s.stack, peel(s.rest))
+end
+
+@inline _advance(t::DepthFirst, ::Type{D}, parent, ::Nothing, y) where {L, R, D <: DepthFirstState{<:Any, L, R}} =
+    _advance(t, D, parent, TreeLevel{L, R}[], y)
+@inline function _advance(t::DepthFirst{order}, ::Type{D}, parent, stack::Vector{TreeLevel{L, R}}, y) where {order, D, L, R}
+    while true
+        if y !== nothing
+            child, rest = y
+            if _visit!(t.visited, child)
+                order === :pre && return child, D(child, rest, stack)
+                y = _peel_children(t, child)
+                y === nothing && return child, D(parent, rest, stack)
+                order !== :post && _exhausted(rest) || push!(stack, TreeLevel{L, R}(parent, rest))
+                parent = _parent(t, child)
+            else
+                y = peel(rest)
+            end
+        elseif isempty(stack)
+            order === :post || return nothing
+            return parent, nothing
+        else
+            level = pop!(stack)
+            order === :post && return parent, D(level.node, level.rest, stack)
+            y = peel(level.rest)
+        end
+    end
+end
+
+@inline iterate(t::BreadthFirst) = _visit!(t.visited, t.root) ? (t.root, nothing) : nothing
+@inline function iterate(t::BreadthFirst, ::Nothing)
+    N, R = _slot_types(t)
+    return _advance(t, BreadthFirstState{N, R}, N[], N[t.root], 0, nothing)
+end
+@inline iterate(t::BreadthFirst, s::BreadthFirstState) =
+    _advance(t, typeof(s), s.level, s.next, s.i, peel(s.rest))
+
+@inline function _advance(t::BreadthFirst, ::Type{B}, level, next, i, y) where {B}
+    while true
+        if y !== nothing
+            child, rest = y
+            if _visit!(t.visited, child)
+                push!(next, child)
+                return child, B(level, next, i, rest)
+            end
+            y = peel(rest)
+        else
+            if i == length(level)
+                isempty(next) && return nothing
+                level, next, i = next, empty!(level), 0
+            end
+            y = _peel_children(t, level[i += 1])
+        end
+    end
+end
 
 end
