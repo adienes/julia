@@ -1015,32 +1015,6 @@ function scan_deps!(stack, could_be_cycle, cycles, pkg, dmap)
     return false
 end
 
-# restrict to dependencies of given packages
-function collect_all_deps(direct_deps, dep, alldeps=Set{Base.PkgId}())
-    for _dep in direct_deps[dep]
-        if !(_dep in alldeps)
-            push!(alldeps, _dep)
-            collect_all_deps(direct_deps, _dep, alldeps)
-        end
-    end
-    return alldeps
-end
-
-function visit_indirect_deps!(direct_deps::Dict{PkgId, Vector{PkgId}}, visited::Set{PkgId},
-                               node::PkgId, all_deps::Set{PkgId})
-    if node in visited
-        return
-    end
-    push!(visited, node)
-    for dep in get(Set{PkgId}, direct_deps, node)
-        if !(dep in all_deps)
-            push!(all_deps, dep)
-            visit_indirect_deps!(direct_deps, visited, dep, all_deps)
-        end
-    end
-    return
-end
-
 # Build dependency graph from an ExplicitEnv.
 # Returns a NamedTuple of (direct_deps, ext_to_parent, parent_to_exts, triggers, loadable, extensions, project_deps, serial_deps).
 function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, requested_pkgids::Vector{PkgId})
@@ -1132,10 +1106,13 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
     while changed
         changed = false
         indirect_deps = Dict{PkgId, Set{PkgId}}()
+        children = pkg -> get(Set{PkgId}, direct_deps, pkg)
         for package in keys(direct_deps)
+            # `package` is included only when reached through a cycle
             all_deps = Set{PkgId}()
-            visited = Set{PkgId}()
-            visit_indirect_deps!(direct_deps, visited, package, all_deps)
+            for dep in children(package)
+                foreach(Returns(nothing), Iterators.dfs(children, dep; visited = all_deps))
+            end
             indirect_deps[package] = all_deps
         end
         for ext in keys(ext_to_parent)
@@ -1203,22 +1180,22 @@ end
 function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgids, triggered_exts::Bool,
                            unforced::Set{PkgId}=Set{PkgId}())
     isempty(pkg_names) && return false
+    children = pkg -> direct_deps[pkg]
     keep = Set{PkgId}()
     for dep_pkgid in keys(direct_deps)
         if dep_pkgid.name in pkg_names
-            push!(keep, dep_pkgid)
-            collect_all_deps(direct_deps, dep_pkgid, keep)
+            foreach(Returns(nothing), Iterators.dfs(children, dep_pkgid; visited = keep))
         end
     end
     for requested_pkgid in requested_pkgids
         if haskey(direct_deps, requested_pkgid)
-            push!(keep, requested_pkgid)
-            collect_all_deps(direct_deps, requested_pkgid, keep)
+            foreach(Returns(nothing), Iterators.dfs(children, requested_pkgid; visited = keep))
         end
     end
     triggered = PkgId[]
     for ext in keys(ext_to_parent)
-        if issubset(collect_all_deps(direct_deps, ext), keep)
+        visited = Set{PkgId}()
+        if all(dep -> all(∈(keep), Iterators.dfs(children, dep; visited)), children(ext))
             push!(keep, ext)
         elseif triggered_exts && any(in(keep), direct_deps[ext])
             push!(triggered, ext)
@@ -1235,7 +1212,7 @@ function filter_dep_graph!(direct_deps, pkg_names, ext_to_parent, requested_pkgi
             if all(dep -> dep in keep || precompiled[dep], direct_deps[ext])
                 push!(keep, ext)
                 # these are precompiled already, so `force` leaves them alone
-                added = setdiff!(collect_all_deps(direct_deps, ext), keep)
+                added = setdiff!(Set{PkgId}(Iterators.dfs(children, ext; visited = Set{PkgId}())), keep)
                 union!(keep, added)
                 union!(unforced, added)
             end
@@ -2062,11 +2039,7 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
 end
 
 function _collect_reachable!(pkg_uuids::Set{UUID}, deps::Dict{UUID, Vector{UUID}}, uuid::UUID)
-    uuid in pkg_uuids && return
-    push!(pkg_uuids, uuid)
-    for dep_uuid in get(Vector{UUID}, deps, uuid)
-        _collect_reachable!(pkg_uuids, deps, dep_uuid)
-    end
+    foreach(Returns(nothing), Iterators.dfs(u -> get(Vector{UUID}, deps, u), uuid; visited = pkg_uuids))
 end
 
 function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
@@ -2370,9 +2343,13 @@ end
 # environment's. The loader's cache rejections cannot show this: an old cache built against
 # another build of the same version is rejected too, and on first use there is no cache.
 function loaded_version_conflicts(s::PrecompileSession, pkgs)
+    children = pkg -> s.direct_deps[pkg]
     deps = Set{PkgId}()
     for pkg in pkgs
-        haskey(s.direct_deps, pkg) && collect_all_deps(s.direct_deps, pkg, deps)
+        haskey(s.direct_deps, pkg) || continue
+        for dep in children(pkg)
+            foreach(Returns(nothing), Iterators.dfs(children, dep; visited = deps))
+        end
     end
     conflicts = PkgId[pkg for pkg in deps if pkg in s.start_loaded_modules && loaded_version_differs(pkg)]
     return sort!([full_name(s.ext_to_parent, pkg) for pkg in conflicts])
@@ -3269,18 +3246,11 @@ function report_precompile_results!(s::PrecompileSession)
                                     push!(get!(Vector{PkgId}, reverse_deps, d), p)
                                 end
                             end
-                            affected = Set{PkgId}()
-                            frontier = PkgId[p for p in loaded_set]
-                            while !isempty(frontier)
-                                p = pop!(frontier)
-                                for rdep in get(reverse_deps, p, PkgId[])
-                                    if rdep ∉ affected && rdep ∉ loaded_set
-                                        push!(affected, rdep)
-                                        push!(frontier, rdep)
-                                    end
-                                end
+                            children = p -> get(reverse_deps, p, PkgId[])
+                            visited = Set{PkgId}()
+                            sum(loaded_set; init = 0) do pkg
+                                count(∉(loaded_set), Iterators.bfs(children, pkg; visited))
                             end
-                            length(affected)
                         end
                         print(iostr, "\n  ",
                             color_string(string(s.n_loaded), Base.warn_color(), s.hascolor),
