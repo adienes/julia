@@ -4021,3 +4021,9 @@ end
     @test !(A <: (Ref{Tuple{Union{String,Ref{U}},Val{Ref{U}}}} where U))
     @test B <: (Ref{Tuple{Union{Ref{U},String},Val{Ref{U}}}} where U)
 end
+
+@testset "a union member that fits without the variables does not constrain them" begin
+    A = Tuple{Ref{Tuple{Union{Tuple{T},Vector{Int}},Union{Ref{T},Ref{Int}},Ref{Ref{Int}}}},Ref{Ref{Ref{Int}}}} where T
+    B = Tuple{Ref{V},Ref{S}} where {S,V<:Tuple{Union{Tuple,Ref{<:Ref},Vector,S},Union{Integer,Ref{S},Tuple{S},Ref},Union{Tuple,Tuple{S,Any},Ref,S}}}
+    @test A <: B
+end

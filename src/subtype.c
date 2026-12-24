@@ -208,6 +208,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // canonical (type-tag-derived) spelling of the same
                               // binding (see `jl_varbinding_t.lb_spell`)
     int intersection;         // true iff subtype is being called from intersection
+    int nested;               // true inside a comparison of variable bounds or invariant parameters
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
     int ignore_lb_required;   // true while checking a variable's declared bound
     int closed_inputs;        // true iff the top-level inputs have no free typevars, so a
@@ -1082,8 +1083,8 @@ static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
             int8_t saved_cov = se->buf[j];     // saved occurs_cov
             int8_t saved_diag = se->buf[j+1];  // saved cov_diag
             int8_t saved_max = saved_cov > saved_diag ? saved_cov : saved_diag;
-            if (is_leaf_typevar(v->var) && cov_count(v) > 1 && saved_max <= 1 && !vb_body_occurs_inv(v))
-                return 0; // check if a variable became diagonal from non-diagonal
+            if (cov_count(v) > saved_max && saved_max <= 1 && is_leaf_typevar(v->var) && !vb_body_occurs_inv(v))
+                return 0; // check if a variable came closer to being diagonal
             if (v->lb_required != se->buf[j+4])
                 return 0; // check if envout constrainedness changed
         }
@@ -1569,6 +1570,9 @@ static jl_value_t *widen_Type_if_concrete(jl_value_t *t JL_PROPAGATES_ROOT, jl_s
 }
 
 static int try_subtype_in_env_existential(jl_value_t *a, jl_value_t *b, jl_stenv_t *e) JL_CANSAFEPOINT;
+
+static int has_union_choice(jl_value_t *x, jl_stenv_t *e) JL_NOTSAFEPOINT;
+static int below_closed_member(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT;
 
 // Map Type{X} to kind type (DataType, UnionAll, Union, TypeofBottom) over union
 // only if the widened kind satisfies `bound` , otherwise leave unchanged
@@ -3013,6 +3017,9 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
     if (jl_is_uniontype(y)) {
         if (obviously_in_union(y, x))
             return 1;
+        if (e->nested && e->Loffset == 0 && has_existential_typevar(y, e) && !has_existential_typevar(x, e) &&
+            !has_union_choice(x, e) && below_closed_member(x, y, e))
+            return 1;
         // The members of a `Type{T}` straddle several kinds, so e.g.
         // `Type{Int} <: Union{DataType,UnionAll}` holds without holding for
         // either branch alone; check the kind cover against the whole union
@@ -3386,6 +3393,8 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
     int has_exists = (!kindx && has_existential_typevar(x, e)) ||
                      (!kindy && has_existential_typevar(y, e));
     jl_saved_unionstate_t oldLunions; push_unionstate(&oldLunions, &e->Lunions);
+    int nested = e->nested;
+    e->nested = 1;
     if (!has_exists) {
         // We can use ∀_∃_subtype safely for ∃ free inputs.
         // This helps to save some bits in union stack.
@@ -3395,6 +3404,7 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         e->Lunions.more = e->Runions.more = 0;
         sub = forall_exists_subtype(x, y, e, param);
         pop_unionstate(&e->Runions, &oldRunions);
+        e->nested = nested;
         pop_unionstate(&e->Lunions, &oldLunions);
         return sub;
     }
@@ -3416,13 +3426,15 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         }
         if (sub)
             set_occurs_cov(e, cov_max);
+        e->nested = nested;
         pop_unionstate(&e->Lunions, &oldLunions);
         return sub;
     }
     if (limit_slow == -1)
         limit_slow = kindx || kindy;
-    jl_savedenv_t se;
+    jl_savedenv_t se, sb;
     save_env(e, &se, 1);
+    int branch_saved = 0;
     int nvars = current_env_length(e);
     int8_t *cov_entry = (int8_t*)alloca(2 * nvars);
     int8_t *cov_max = cov_entry + nvars;
@@ -3430,6 +3442,7 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
     int count, limited = 0, ini_count = 0;
     jl_saved_unionstate_t latestLunions = {0, 0, 0, NULL};
     while (1) {
+        jl_savedenv_t *start = &se; // `e` where the current ∀ branch began
         count = ini_count;
         get_occurs_cov(e, cov_max);
         if (ini_count == 0)
@@ -3437,12 +3450,16 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         else
             pop_unionstate(&e->Lunions, &latestLunions);
         while (1) {
+            int16_t more = e->Runions.more;
             e->Lunions.more = 0;
             e->Lunions.depth = 0;
             if (count < 4) count++;
             set_occurs_cov(e, cov_entry);
             sub = subtype(x, y, e, param);
             max_occurs_cov(e, cov_max);
+            // drop the other ∃ choices of a branch that left the env as it was
+            if (sub && e->Runions.more > more && env_unchanged(e, start))
+                e->Runions.more = more;
             if (limit_slow && count == 4)
                 limited = 1;
             if (!sub || !next_union_state(e, 0))
@@ -3454,6 +3471,15 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
                 set_occurs_cov(e, cov_max);
                 re_save_env(e, &se, 1);
                 e->Runions.more = oldRmore;
+                start = &se;
+            }
+            else {
+                if (branch_saved)
+                    re_save_env(e, &sb, 1);
+                else
+                    save_env(e, &sb, 1);
+                branch_saved = 1;
+                start = &sb;
             }
         }
         if (sub || e->Runions.more == oldRmore)
@@ -3471,7 +3497,10 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         // Ignore the rest ∃Union decisions if env is unchanged/limited.
         // As otherwise it might cause combinatorial explosion without making any difference to the result.
         e->Runions.more = oldRmore;
+    if (branch_saved)
+        free_env(&sb);
     free_env(&se);
+    e->nested = nested;
     pop_unionstate(&e->Lunions, &oldLunions);
     return sub;
 }
@@ -3655,6 +3684,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->spell_channel = BOUND_EGAL;
     e->value_descent = 0;
     e->intersection = 0;
+    e->nested = 0;
     e->triangular = 0;
     e->ignore_lb_required = 0;
     e->closed_inputs = 0;
@@ -4618,6 +4648,36 @@ static int try_subtype_in_env_nonexistential(jl_value_t *a, jl_value_t *b, jl_st
     restore_env(e, &se, 0);
     free_env(&se);
     return ret;
+}
+
+// Whether a comparison may have to go through the members of a union in `x`.
+static int has_union_choice(jl_value_t *x, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(x))
+        return 1;
+    if (jl_is_unionall(x))
+        return has_union_choice(((jl_unionall_t*)x)->var->ub, e) || has_union_choice(((jl_unionall_t*)x)->body, e);
+    if (jl_is_vararg(x))
+        return has_union_choice(jl_unwrap_vararg(x), e);
+    if (jl_is_typevar(x)) {
+        jl_varbinding_t *vb = lookup(e, (jl_tvar_t*)x);
+        jl_value_t *ub = vb == NULL ? ((jl_tvar_t*)x)->ub : vb->ub;
+        return jl_has_free_typevars(ub) || has_union_choice(ub, e);
+    }
+    for (size_t i = 0; jl_is_tuple_type(x) && i < jl_nparams(x); i++) {
+        if (has_union_choice(jl_tparam(x, i), e))
+            return 1;
+    }
+    return 0;
+}
+
+// Whether `x` is below a member of the union `y` that has no existential variable.
+static int below_closed_member(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(y))
+        return below_closed_member(x, ((jl_uniontype_t*)y)->a, e) ||
+               below_closed_member(x, ((jl_uniontype_t*)y)->b, e);
+    return !has_existential_typevar(y, e) && try_subtype_in_env_nonexistential(x, y, e);
 }
 
 static void set_bound(jl_value_t **bound, jl_value_t *val, jl_tvar_t *v, jl_stenv_t *e) JL_NOTSAFEPOINT
