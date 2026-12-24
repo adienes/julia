@@ -1086,13 +1086,11 @@ function test_intersection()
     # issue #21118
     A = Tuple{Ref, Vararg{Any}}
     B = Tuple{Vararg{Union{Z,Ref,Nothing}}} where Z<:Union{Ref,Nothing}
-    @test B <: _type_intersect(A, B)
-    # TODO: this would be a better version of that test:
-    #let T = _type_intersect(A, B)
-    #    @test T <: A
-    #    @test T <: B
-    #    @test Tuple{Ref, Vararg{Union{Ref,Nothing}}} <: T
-    #end
+    let T = _type_intersect(A, B)
+        @test T <: A
+        @test T <: B
+        @test Tuple{Ref, Vararg{Union{Ref,Nothing}}} <: T
+    end
     @testintersect(Tuple{Int,Any,Vararg{A}} where A>:Integer,
                    Tuple{Any,Int,Vararg{A}} where A>:Integer,
                    Tuple{Int,Int,Vararg{A}} where A>:Integer)
@@ -4146,4 +4144,33 @@ end
 @testset "no concrete type between the bounds of a diagonal variable" begin
     @test typeintersect(Tuple{T,T} where T>:Vector{Int}, Tuple{Any,AbstractString}) === Union{}
     @test typeintersect(Tuple{Any,AbstractString}, Tuple{T,T} where T>:Vector{Int}) === Union{}
+end
+
+@testset "empty `Vararg` tails (#63496)" begin
+    @testmember(Ref{NTuple{K,Real}} where K, Ref{NTuple{K,Int}} where K, Ref{Tuple{}})
+    @testmember(Ref{Tuple{Int,Vararg{Real,K}}} where K, Ref{Tuple{Int,Vararg{Int,K}}} where K, Ref{Tuple{Int}})
+    @testmember(Tuple{NTuple{K,Ref{V}},Vector{V}} where {K,V}, Tuple{NTuple{K,Ref{String}},Vector{Int}} where K,
+                Tuple{Tuple{},Vector{Int}})
+    @testmember(Tuple{Ref{NTuple{K,V}} where K,Vector{V}} where V, Tuple{Ref{NTuple{K,String}} where K,Vector{Int}},
+                Tuple{Ref{Tuple{}},Vector{Int}})
+    @testmember(Tuple{NTuple{N,Val{N}},Val{N}} where N, Tuple{NTuple{N,Val{1}} where N,Val{0}}, Tuple{Tuple{},Val{0}})
+    @testmember(Tuple{Ref{NTuple{M,Int}},Ref{NTuple{N,S}},Ref{S}} where {M,N,S}, Tuple{Ref{V},Ref{V},Ref{String}} where V,
+                Tuple{Ref{Tuple{}},Ref{Tuple{}},Ref{String}})
+end
+
+@testset "empty tails whose variables bound others" begin
+    @testmember(Tuple{S,Vararg{Ref{S}}} where S, Tuple{NTuple{N,Val{N}},Vararg{Ref{S}}} where {S<:Ref,N},
+                Tuple{Tuple{Val{2},Val{2}}})
+    @testmember(Tuple{Ref{T},Vararg{S}} where {S<:Ref,T<:S}, Tuple{S,Vararg{Ref{S}}} where S, Tuple{Ref{Ref}})
+    @testmember(Tuple{S,S,Vararg{T}} where {S,T<:Ref{S}},
+                Tuple{NTuple{N,Val{N}},NTuple{N,Val{N}},Vararg{Ref{S}}} where {S<:Ref,N},
+                Tuple{Tuple{Val{2},Val{2}},Tuple{Val{2},Val{2}}})
+end
+
+@testset "a variable of an empty tail need not be a length" begin
+    X = Tuple{Tuple{Vararg{NTuple{N,Int}}},Val{N}} where N
+    @testmember(X, Tuple{Tuple{Vararg{Tuple{Vararg{Int}}}},Val{:a}}, Tuple{Tuple{},Val{:a}})
+    X = Tuple{Tuple{Vararg{NTuple{N,Int}}},Vector{N}} where N
+    @testmember(X, Tuple{Tuple{Vararg{Tuple{Vararg{Int}}}},Vector{Int}}, Tuple{Tuple{},Vector{Int}})
+    @testmember(Tuple{Vararg{Val{N}}} where N, Tuple{Any,Vararg{Val{:a}}}, Tuple{Val{2}})
 end

@@ -4553,6 +4553,12 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
 }
 
 // Whether every variable is as `se` saved it, apart from the variables `skip1` and `skip2`.
+// Whether no type but `ub` itself and `Union{}` is below `ub`, so that all values under it are concrete.
+static int has_one_value_below(jl_value_t *ub) JL_NOTSAFEPOINT
+{
+    return jl_is_concrete_type(ub) && !jl_is_kind(ub);
+}
+
 static int env_is_as_saved(jl_stenv_t *e, jl_savedenv_t *se, jl_value_t *skip1, jl_value_t *skip2) JL_NOTSAFEPOINT
 {
     jl_value_t **roots = se->roots;
@@ -4562,9 +4568,12 @@ static int env_is_as_saved(jl_stenv_t *e, jl_savedenv_t *se, jl_value_t *skip1, 
     for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, roots += 3, s++) {
         if ((jl_value_t*)v->var == skip1 || (jl_value_t*)v->var == skip2)
             continue;
-        if (v->lb != roots[0] || v->ub != roots[1] || (jl_value_t*)v->innervars != roots[2] ||
-            v->occurs != s->occurs || v->occurs_inv != s->occurs_inv || v->occurs_cov != s->occurs_cov ||
-            v->cov_diag != s->cov_diag || v->max_offset != s->max_offset || v->concrete != s->concrete)
+        if (v->lb != roots[0] || v->ub != roots[1] || (jl_value_t*)v->innervars != roots[2] || v->max_offset != s->max_offset)
+            return 0;
+        if (has_one_value_below(v->ub) && v->occurs_inv == s->occurs_inv)
+            continue;
+        if (v->occurs != s->occurs || v->occurs_inv != s->occurs_inv || v->occurs_cov != s->occurs_cov ||
+            v->cov_diag != s->cov_diag || v->concrete != s->concrete)
             return 0;
     }
     return 1;
@@ -5925,6 +5934,19 @@ static int intersect_vararg_length(jl_value_t *v, ssize_t n, jl_stenv_t *e, int8
     return 1;
 }
 
+static jl_value_t *intersect_branches(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only, jl_param_pos_t param) JL_CANSAFEPOINT;
+
+// Intersect the elements of two tails, joining the arms of a union.
+static jl_value_t *intersect_tail_element(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    if (param == PARAM_INVARIANT || !(jl_is_uniontype(x) || jl_is_uniontype(y)))
+        return intersect(x, y, e, param);
+    jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
+    jl_value_t *res = intersect_branches(x, y, e, 0, param);
+    pop_unionstate(&e->Runions, &oldRunions);
+    return res;
+}
+
 static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t offset, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     // Vararg: covariant in first parameter, invariant in second
@@ -5933,9 +5955,9 @@ static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t
     // in Vararg{T1} <: Vararg{T2}, need to check subtype twice to
     // simulate the possibility of multiple arguments, which is needed
     // to implement the diagonal rule correctly.
-    if (intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param) == jl_bottom_type)
+    if (intersect_tail_element(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param) == jl_bottom_type)
         return jl_bottom_type;
-    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+    jl_value_t *i2=NULL, *ii = intersect_tail_element(xp1, yp1, e, PARAM_COVARIANT);
     if (ii == jl_bottom_type)
         return jl_bottom_type;
     if (!xp2 && !yp2) {
@@ -6007,6 +6029,141 @@ static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t
     return ii;
 }
 
+typedef struct {
+    jl_tvar_t *var;
+    jl_value_t *tail;
+    int seen;
+} occurs_outside_ctx_t;
+
+static int occurs_outside_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    occurs_outside_ctx_t *ctx = (occurs_outside_ctx_t*)ctx_;
+    if (jl_is_known_closed(t))
+        return -1;
+    if (t == ctx->tail)
+        return ctx->seen++ ? 1 : -1;
+    return t == (jl_value_t*)ctx->var;
+}
+
+JL_TYPE_WALKER(occurs_outside_walk, occurs_outside_visit)
+
+// Whether the elements of `tail` after the first `skip` mention a variable that is also used outside of them.
+static int tail_shares_var(jl_value_t *tail, ssize_t skip, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    jl_value_t *elt = jl_unwrap_vararg(tail);
+    if (!jl_has_free_typevars(elt))
+        return 0;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
+        if (!jl_has_typevar(elt, v->var))
+            continue;
+        occurs_outside_ctx_t ctx = { v->var, tail, 0 };
+        if (skip > 0 || jl_unwrap_vararg_num(tail) == (jl_value_t*)v->var || v->ua == NULL || v->ua->var != v->var ||
+            occurs_outside_walk(v->ua->body, 0, NULL, &ctx))
+            return 1;
+        if (jl_has_free_typevars(v->var->lb) || jl_has_free_typevars(v->var->ub))
+            return 1;
+        for (jl_varbinding_t *w = e->vars; w != NULL; w = w->prev) {
+            if (w != v && (jl_has_typevar(w->var->lb, v->var) || jl_has_typevar(w->var->ub, v->var)))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+// The value of `t` if it is a variable that has only one, else `t` itself.
+static jl_value_t *pinned_value(jl_value_t *t, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    jl_varbinding_t *v = jl_is_typevar(t) ? lookup(e, (jl_tvar_t*)t) : NULL;
+    return v && v->lb == v->ub ? v->ub : t;
+}
+
+// Whether the elements of two tails are the same type (1), are not (0), or this depends on
+// variables (-1).
+static int tail_elements_equal(jl_value_t *xi, jl_value_t *yi, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    jl_value_t *x = pinned_value(jl_unwrap_vararg(xi), e), *y = pinned_value(jl_unwrap_vararg(yi), e);
+    if (obviously_egal(x, y))
+        return 1;
+    if (jl_has_free_typevars(x) || jl_has_free_typevars(y))
+        return -1;
+    return jl_types_equal(x, y);
+}
+
+// The variable that gives the length of `tail`, unless the elements of `tail` or `other` use it too.
+static jl_value_t *separate_length(jl_value_t *tail, jl_value_t *other) JL_NOTSAFEPOINT
+{
+    jl_value_t *n = jl_unwrap_vararg_num(tail);
+    if (n == NULL || jl_has_typevar(jl_unwrap_vararg(tail), (jl_tvar_t*)n) || jl_has_typevar(jl_unwrap_vararg(other), (jl_tvar_t*)n))
+        return NULL;
+    return n;
+}
+
+// Whether two tails go on where both have started, or -1 if that depends on their lengths.
+static int tails_go_on(jl_value_t *xi, jl_value_t *yi, ssize_t offset, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    for (int R = 0; R < 2; R++) {
+        jl_value_t *tail = R ? yi : xi, *n = jl_unwrap_vararg_num(tail);
+        ssize_t skip = R ? -offset : offset;
+        if (n == NULL)
+            continue;
+        n = pinned_value(n, e);
+        if (jl_is_long(n))
+            return jl_unbox_long(n) > (skip > 0 ? skip : 0);
+    }
+    return -1;
+}
+
+// Intersect two tails, where `yi` starts `offset` elements after `xi`. Returns `Union{}` if both
+// must be empty, and NULL if this branch has no solution.
+static jl_value_t *intersect_tails(jl_value_t *xi, jl_value_t *yi, ssize_t offset, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    int16_t more = e->Runions.more;
+    int ask = 0, empty = pick_union_decision(e, 1);
+    int known = tails_go_on(xi, yi, offset, e);
+    if (known >= 0) {
+        empty = !known;
+    }
+    else if (param != PARAM_INVARIANT) {
+        ask = tail_shares_var(xi, offset, e) || tail_shares_var(yi, -offset, e);
+    }
+    else if (jl_unwrap_vararg_num(xi) && jl_unwrap_vararg_num(yi)) {
+        ask = jl_has_free_typevars(jl_unwrap_vararg(xi)) || jl_has_free_typevars(jl_unwrap_vararg(yi));
+        if (!ask)
+            empty = !tail_elements_equal(xi, yi, e);
+    }
+    if (!ask)
+        e->Runions.more = more;
+    if (empty)
+        return jl_bottom_type;
+    int16_t asked = e->Runions.depth;
+    jl_value_t *ii = NULL;
+    JL_GC_PUSH1(&ii);
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    e->vararg_elements++;
+    ii = intersect_varargs((jl_vararg_t*)xi, (jl_vararg_t*)yi, offset, e, param);
+    e->vararg_elements--;
+    if (ii == jl_bottom_type) {
+        if (ask || known > 0)
+            ii = NULL;
+        else
+            restore_env(e, &se, 1);
+    }
+    else if (ask) {
+        if (env_is_as_saved(e, &se, separate_length(xi, yi), separate_length(yi, xi)) &&
+            (param != PARAM_INVARIANT || tail_elements_equal(xi, yi, e) == 1)) {
+            // empty tails are no other choice then
+            if (e->Runions.more == asked)
+                e->Runions.more = more;
+        }
+        else if (e->Runions.more > e->state_more) {
+            e->state_more = e->Runions.more;
+        }
+    }
+    free_env(&se);
+    JL_GC_POP();
+    return ii;
+}
 
 static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
 {
@@ -6089,19 +6246,13 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
         }
         jl_value_t *ii = NULL;
         if (vx && vy) {
-            jl_savedenv_t se;
-            save_env(e, &se, 1);
-            e->vararg_elements++;
-            ii = intersect_varargs((jl_vararg_t*)xi,
-                                   (jl_vararg_t*)yi,
-                                   lly - llx, // xi's offset: {A^n...,Vararg{T,N}} ∩ {Vararg{S,M}}
-                                            // {(A∩S)^n...,Vararg{T∩S,N}} plus N = M-n
-                                   e,
-                                   param);
-            e->vararg_elements--;
-            if (ii == jl_bottom_type)
-                restore_env(e, &se, 1);
-            free_env(&se);
+            // xi's offset: {A^n...,Vararg{T,N}} ∩ {Vararg{S,M}}
+            // {(A∩S)^n...,Vararg{T∩S,N}} plus N = M-n
+            ii = intersect_tails(xi, yi, lly - llx, e, param);
+            if (ii == NULL) {
+                res = jl_bottom_type;
+                break;
+            }
         }
         else {
             ii = intersect(jl_is_vararg(xi) ? jl_unwrap_vararg(xi) : xi,
