@@ -4127,3 +4127,9 @@ end
                 Tuple{Ref{K}, Ref{Union{Ref{Ref{K}}, Q(Any)}}} where K,
                 Tuple{Ref{Int}, Ref{Q(Any)}})
 end
+
+@testset "union choices that only the first pass over a variable met" begin
+    @testmember(Tuple{Union{Ref{T},Set{T}},T,Union{Ref{T},Vector{T}}} where T,
+                Tuple{Union{Ref,Set},Int,Union{Ref,Vector{String}}},
+                Tuple{Set{Int},Int,Ref{Int}})
+end

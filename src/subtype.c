@@ -222,6 +222,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // Nesting depth of Vararg element intersections, where disjoint types admit empty tuples.
     // Each intersect_all starts a new scope.
     int vararg_elements;
+    int state_more;           // deepest untried union choice whose arm changed `vars`
     jl_array_t *marks;        // pairs of a variable and `jl_false` if the result uses it where no input uses it
 } jl_stenv_t;
 
@@ -434,6 +435,7 @@ typedef struct {
     int8_t lb_required;
     int8_t lb_spell;
     int8_t pinned;
+    int8_t concrete; // `restore_env` does not reset this
 } jl_savedvar_t;
 
 // Combined covariance count used for diagonal-rule decisions: the max of the
@@ -508,6 +510,7 @@ static void re_save_env(jl_stenv_t *e, jl_savedenv_t *se, int root)
         s->lb_required = v->lb_required;
         s->lb_spell = v->lb_spell;
         s->pinned = v->pinned;
+        s->concrete = v->concrete;
         v = v->prev;
         s++;
     }
@@ -3746,6 +3749,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->intersecting = NULL;
     e->Loffset = 0;
     e->vararg_elements = 0;
+    e->state_more = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
     e->Lunions.used = 0;       e->Runions.used = 0;
@@ -4548,6 +4552,24 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
     return res;
 }
 
+// Whether every variable is as `se` saved it, apart from the variables `skip1` and `skip2`.
+static int env_is_as_saved(jl_stenv_t *e, jl_savedenv_t *se, jl_value_t *skip1, jl_value_t *skip2) JL_NOTSAFEPOINT
+{
+    jl_value_t **roots = se->roots;
+    if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1))
+        roots = jl_svec_data((jl_svec_t*)se->roots[0]);
+    jl_savedvar_t *s = se->vars;
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, roots += 3, s++) {
+        if ((jl_value_t*)v->var == skip1 || (jl_value_t*)v->var == skip2)
+            continue;
+        if (v->lb != roots[0] || v->ub != roots[1] || (jl_value_t*)v->innervars != roots[2] ||
+            v->occurs != s->occurs || v->occurs_inv != s->occurs_inv || v->occurs_cov != s->occurs_cov ||
+            v->cov_diag != s->cov_diag || v->max_offset != s->max_offset || v->concrete != s->concrete)
+            return 0;
+    }
+    return 1;
+}
+
 static jl_value_t *intersect_union(jl_value_t *x, jl_uniontype_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     int no_free = !jl_has_free_typevars(x) && !jl_has_free_typevars((jl_value_t*)u);
@@ -4591,7 +4613,15 @@ static jl_value_t *intersect_union(jl_value_t *x, jl_uniontype_t *u, jl_stenv_t 
         } while (jl_is_uniontype(choice));
     }
     // try all possible choices in covariant position; union them all together at the top level
-    return R ? intersect(x, choice, e, param) : intersect(choice, x, e, param);
+    if (e->vars == NULL)
+        return R ? intersect(x, choice, e, param) : intersect(choice, x, e, param);
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    jl_value_t *res = R ? intersect(x, choice, e, param) : intersect(choice, x, e, param);
+    if (e->Runions.more > e->state_more && !env_is_as_saved(e, &se, NULL, NULL))
+        e->state_more = e->Runions.more;
+    free_env(&se);
+    return res;
 }
 
 // set a variable to a non-type constant
@@ -5762,37 +5792,6 @@ static int unionall_always_cov(jl_unionall_t *u, jl_param_pos_t param) JL_NOTSAF
                                 never_occurs_in_inside_ub(u->body, u->var));
 }
 
-// Record what `restore_env` does not reset: whether each variable is concrete,
-// and how many inner variables it has.
-static void snapshot_env_extra(jl_stenv_t *e, int8_t *concrete, size_t *ninner) JL_NOTSAFEPOINT
-{
-    int i = 0;
-    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
-        concrete[i] = v->concrete;
-        ninner[i] = v->innervars ? jl_array_nrows(v->innervars) : 0;
-    }
-}
-
-// Whether every variable in `e` has the bounds `se` saved and is otherwise as
-// `snapshot_env_extra` found it.
-static int env_unchanged_since(jl_stenv_t *e, jl_savedenv_t *se, const int8_t *concrete, const size_t *ninner) JL_NOTSAFEPOINT
-{
-    jl_value_t **roots = NULL;
-    if (se->gcframe.nroots == JL_GC_ENCODE_PUSHARGS(1))
-        roots = jl_svec_data((jl_svec_t*)se->roots[0]);
-    else if (se->gcframe.nroots)
-        roots = se->roots;
-    if (roots == NULL)
-        return e->vars == NULL;
-    int i = 0;
-    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i++) {
-        if (v->lb != roots[3*i] || v->ub != roots[3*i + 1] || (jl_value_t*)v->innervars != roots[3*i + 2] ||
-            v->concrete != concrete[i] || (v->innervars ? jl_array_nrows(v->innervars) : 0) != ninner[i])
-            return 0;
-    }
-    return 1;
-}
-
 static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     jl_value_t *res = NULL;
@@ -5813,15 +5812,12 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     if (e->marks == NULL)
         e->marks = marks = jl_alloc_vec_any(0);
     size_t nmarks = jl_array_nrows(e->marks);
-    int envlen = current_env_length(e);
-    int8_t *outer_concrete = (int8_t*)alloca(envlen);
-    size_t *outer_ninner = (size_t*)alloca(envlen * sizeof(size_t));
-    snapshot_env_extra(e, outer_concrete, outer_ninner);
     int noinv = !body_occurs_inv;
     if (is_leaf_typevar(u->var) && noinv && unionall_always_cov(u, param))
         vb.constraintkind = 1;
     res = intersect_unionall_(t, u, e, R, param, &vb);
     vb.intersected = 1;
+    int state_more = e->state_more, rerun = 0;
     if (vb.limited) {
         // if the environment got too big, avoid tree recursion and propagate the flag
         if (e->vars)
@@ -5836,15 +5832,11 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
         else if (cov_count(&vb) && vb.occurs < 2 && noinv && never_occurs_in_inside_ub(u->body, u->var))
             vb.constraintkind = 1;
         int reintersection = constraint1 != vb.constraintkind || vb.concrete || (vb.occurs_inv == 1 && vb.occurs > 1);
-        // If only `constraintkind` changed but the first pass never consulted it and left
-        // every bound as it found it, the second pass would start from the same state and
-        // repeat the first. Skipping it keeps nested variables from doubling the work each (#65566).
         if (reintersection && constraint1 != vb.constraintkind && !vb.concrete &&
             !(vb.occurs_inv == 1 && vb.occurs > 1) && !vb.constraint_used && !vb.intvalued &&
             vb.max_offset == -1 && vb.innervars == NULL && !vb.pinned && !vb.widened_to_kind &&
             !vb.lb_certainty && !vb.lb_required && !vb.lb_spell &&
-            vb.lb == u->var->lb && vb.ub == u->var->ub &&
-            env_unchanged_since(e, &se, outer_concrete, outer_ninner))
+            vb.lb == u->var->lb && vb.ub == u->var->ub)
             reintersection = 0;
         if (reintersection) {
             if (constraint1 == 1) {
@@ -5852,6 +5844,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
                 vb.ub = vb.var->ub;
             }
             restore_env(e, &se, vb.constraintkind == 1 ? 1 : 0);
+            rerun = 1;
             if (vb.constraintkind == 1)
                 forget_marks(e, nmarks);
             vb.occurs = vb.occurs_cov = vb.occurs_inv = vb.cov_diag = 0;
@@ -5865,6 +5858,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
             // otherwise use original (possibly non-precise) bound
             if (is_leaf_bound(vb.ub)) {
                 restore_env(e, &se, 1);
+                rerun = 1;
                 vb.lb = vb.var->lb;
                 forget_marks(e, nmarks);
                 vb.occurs = vb.occurs_cov = vb.occurs_inv = vb.cov_diag = 0;
@@ -5874,6 +5868,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
         else {
             // actually non-diagonal: reintersect without widening or constraint
             restore_env(e, &se, 1);
+            rerun = 1;
             vb.lb = vb.var->lb;
             vb.ub = vb.var->ub;
             vb.constraintkind = 0;
@@ -5883,6 +5878,8 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
             res = intersect_unionall_(t, u, e, R, param, &vb);
         }
     }
+    if (rerun && state_more > e->Runions.more)
+        e->Runions.more = state_more;
     if (marks != NULL)
         e->marks = NULL;
     free_env(&se);
@@ -6890,8 +6887,9 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
     e->Runions.depth = 0;
     e->Runions.more = 0;
     e->Runions.used = 0;
-    int vararg_elements = e->vararg_elements;
+    int vararg_elements = e->vararg_elements, state_more = e->state_more;
     e->vararg_elements = 0;
+    e->state_more = 0;
     jl_value_t **is;
     JL_GC_PUSHARGS(is, 3);
     size_t nmarks = e->marks == NULL ? 0 : jl_array_nrows(e->marks);
@@ -6912,6 +6910,7 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
             break;
         e->Runions.depth = 0;
         e->Runions.more = 0;
+        e->state_more = 0;
         is[2] = (jl_value_t*)set_aside_marks(e, nmarks, (jl_array_t*)is[2]);
 
         is[1] = intersect(x, y, e, PARAM_NONE);
@@ -6954,6 +6953,7 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
         jl_array_ptr_1d_append(e->marks, (jl_array_t*)is[2]);
     free_env(&se);
     e->vararg_elements = vararg_elements;
+    e->state_more = state_more;
     JL_GC_POP();
     return is[0];
 }
