@@ -2700,7 +2700,7 @@ abstract type P47654{A} end
     #issue 39099
     A = Tuple{Tuple{Int, Int, Vararg{Int, N}}, Tuple{Int, Vararg{Int, N}}, Tuple{Vararg{Int, N}}} where N
     B = Tuple{NTuple{N, Int}, NTuple{N, Int}, NTuple{N, Int}} where N
-    @test_broken !(A <: B)
+    @test !(A <: B)
 
     #issue 35698
     @test typeintersect(Type{Tuple{Vector{T} where T}}, UnionAll) != Union{}
@@ -4173,4 +4173,62 @@ end
     X = Tuple{Tuple{Vararg{NTuple{N,Int}}},Vector{N}} where N
     @testmember(X, Tuple{Tuple{Vararg{Tuple{Vararg{Int}}}},Vector{Int}}, Tuple{Tuple{},Vector{Int}})
     @testmember(Tuple{Vararg{Val{N}}} where N, Tuple{Any,Vararg{Val{:a}}}, Tuple{Val{2}})
+end
+
+@testset "tails whose lengths differ by a constant" begin
+    X = Tuple{NTuple{N,Int},Ref{NTuple{N,Int}},Int} where N
+    Y = Tuple{Tuple{Int,Vararg{Int,M}},Ref{Tuple{Int,Int,Vararg{Int,M}}},Any} where M
+    @testintersect(X, Y, Union{})
+    X = Tuple{NTuple{N,Int},NTuple{N,Real},Int} where N
+    Y = Tuple{Tuple{Int,Vararg{Int,M}},NTuple{M,Int},Any} where M
+    @testintersect(X, Y, Union{})
+    @testmember(Tuple{NTuple{N,Int},Ref{Tuple{NTuple{M,Int},NTuple{N,Int}}},NTuple{M,Int}} where {M,N},
+                Tuple{Tuple{Int,Vararg{Int}},Ref{Tuple{S,S}} where S,Tuple{Int,Int,Vararg{Int}}},
+                Tuple{NTuple{2,Int},Ref{Tuple{NTuple{2,Int},NTuple{2,Int}}},NTuple{2,Int}})
+    @testmember(Tuple{NTuple{N,Int},NTuple{N,Any},Val{N}} where N, Tuple{Tuple{Int,Vararg{Any}},Tuple{Any,Any,Vararg},Any},
+                Tuple{NTuple{2,Int},NTuple{2,Any},Val{2}})
+    X = Tuple{Val{NTuple{N,Int}},Ref{Tuple{T}},Ref{Tuple{Int,Vararg{Int,N}}},Ref{Tuple{Int,Vararg{Int,N}}}} where {N,T}
+    Y = Tuple{Val{S},Ref{S},Ref{NTuple{M,Int}},Ref{NTuple{M,Int}}} where {S,M}
+    @testintersect(X, Y, Tuple{Val{Tuple{Int}},Ref{Tuple{Int}},Ref{Tuple{Int,Int}},Ref{Tuple{Int,Int}}})
+end
+
+@testset "the lengths of tails in a subtype query" begin
+    X = Tuple{Tuple{Int,Vararg{Int,M}},Val{M}} where M
+    Y = Tuple{NTuple{N,Int},Val{N}} where N
+    @test ((1,), Val(0)) isa X
+    @test !(((1,), Val(0)) isa Y)
+    @test !(X <: Y)
+    @testintersect(X, Y, Union{})
+    @test !((Tuple{Val{M},Tuple{Int,Vararg{Int,M}}} where M) <: (Tuple{Val{N},NTuple{N,Int}} where N))
+    @test !((Tuple{NTuple{N,Int},Tuple{Int,Vararg{Int,N}}} where N) <: (Tuple{NTuple{N,Int},NTuple{N,Int}} where N))
+    @test (Tuple{Tuple{Int,Vararg{Int,M}},Tuple{Int,Vararg{Int,M}}} where M) <: (Tuple{NTuple{N,Int},NTuple{N,Int}} where N)
+end
+
+@testset "a length and the same length plus one" begin
+    @test !((Tuple{Tuple{Any,Int,Vararg{Real,N}},Val{N}} where N) <: (Tuple{Tuple{Any,Vararg{Real,N}},Val{N}} where N))
+    @test !(Tuple{Tuple{Tuple{Any,Vararg{Any,K}},Val{K}} where K} <: (Tuple{Tuple{NTuple{N,Any},Val{N}}} where N))
+end
+
+@testset "a tail that other elements of the tuple were matched with" begin
+    @testmember(Tuple{Vararg{T}} where T, Tuple{Any,Vararg{String}}, Tuple{Int})
+    @testmember(Ref{S} where {N,S>:NTuple{N,Int}}, Ref{NTuple{M,String}} where M, Ref{Tuple{}})
+    @testmember(Ref{S} where {N,S>:NTuple{N,Int}}, Ref{Tuple{Int,Vararg{String,M}}} where M, Ref{Tuple{Int}})
+    @testmember(Tuple{Val{N},Ref{S} where S>:NTuple{N,Val{3}}} where N, Tuple{Val{0},Ref{NTuple{N,Val{N}}}} where N,
+                Tuple{Val{0},Ref{Tuple{}}})
+end
+
+@testset "a length that differs by a constant in the elements of a tail" begin
+    @testmember(Tuple{Val{1},Vararg{NTuple{N,Any}}} where N, Tuple{Val{M},Vararg{Tuple{Any,Any,Vararg{Any,M}}}} where M,
+                Tuple{Val{1},NTuple{3,Int}})
+    @testmember(Tuple{Any,Vararg{Tuple{Int,Int,Vararg{Int}}}}, Tuple{NTuple{N,Any},Vararg{Tuple{Any,Vararg{Int,N}}}} where N,
+                Tuple{Tuple{Any},Tuple{Int,Int}})
+end
+
+@testset "a length that several parts of a tuple repeat" begin
+    @testmember(Tuple{Tuple{Val{N},Vararg{T,N}},Tuple{Union{Val{2},Val{N}},Val{K},T,Vararg{Val{L},L}},Tuple{Vararg{Tuple{Int,Vararg{Int,P}},Q}}} where {N,T<:Val{N},K,L,P,Q},
+                Tuple{S,Tuple{Val{N},Val{2},Val{N}},Tuple{Vararg{Tuple{Int,Vararg{Int,P}},Q}}} where {N,S<:Tuple{Val{N},Val{N},Vararg{Val{N}}},P,Q},
+                Tuple{Tuple{Val{1},Val{1}},Tuple{Val{1},Val{2},Val{1}},Tuple{}})
+    X = Tuple{Tuple{Tuple{Int,Vararg{Int,M}},Tuple{Int,Int,Vararg{Int,M}}} where M,Ref{Tuple{Ref{T},Ref{T}} where T}}
+    Y = Tuple{Tuple{NTuple{N,Int},NTuple{M,Int}},Ref{S} where S>:Tuple{Ref{Val{N}},Ref{Val{M}}}} where {N,M}
+    @test !(X <: Y)
 end
