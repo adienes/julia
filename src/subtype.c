@@ -6734,80 +6734,167 @@ jl_svec_t *jl_outer_unionall_vars(jl_value_t *u)
     return vec;
 }
 
-// For (possibly unions or unionalls of) tuples `a` and `b`, return the tuple of
-// pointwise unions. Note that this may in general be wider than `Union{a,b}`.
-// If `a` and `b` are not (non va-)tuples of equal length (or unions or unionalls
-// of such), return NULL.
-static jl_value_t *switch_union_tuple(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
+// `t` with a `where` for each of `vars`, the first one outermost.
+static jl_value_t *wrap_vars(jl_value_t *t JL_MAYBE_UNROOTED, jl_array_t *vars) JL_CANSAFEPOINT
 {
-    if (jl_is_unionall(a)) {
-        jl_unionall_t *ua = (jl_unionall_t*)a;
-        if (jl_is_unionall(b)) {
-            jl_unionall_t *ub = (jl_unionall_t*)b;
-            if (ub->var->lb == ua->var->lb && ub->var->ub == ua->var->ub) {
-                jl_value_t *ub2 = jl_instantiate_unionall(ub, (jl_value_t*)ua->var);
-                jl_value_t *ans = NULL;
-                JL_GC_PUSH2(&ub2, &ans);
-                ans = switch_union_tuple(ua->body, ub2);
-                if (ans != NULL)
-                    ans = jl_type_unionall(ua->var, ans);
-                JL_GC_POP();
-                return ans;
+    JL_GC_PUSH1(&t);
+    for (size_t i = jl_array_nrows(vars); i > 0; i--) {
+        if (jl_array_ptr_ref(vars, i - 1) != NULL)
+            t = jl_type_unionall((jl_tvar_t*)jl_array_ptr_ref(vars, i - 1), t);
+    }
+    JL_GC_POP();
+    return t;
+}
+
+// The body of `t`; the variables around it are added to `vars`.
+static jl_value_t *open_vars(jl_value_t *t JL_PROPAGATES_ROOT, jl_array_t *vars) JL_CANSAFEPOINT
+{
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body)
+        jl_array_ptr_1d_push(vars, (jl_value_t*)((jl_unionall_t*)t)->var);
+    return t;
+}
+
+// Whether `t` is a member of the union `u`.
+static int has_member(jl_value_t *u, jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(u))
+        return has_member(((jl_uniontype_t*)u)->a, t) || has_member(((jl_uniontype_t*)u)->b, t);
+    return obviously_egal(u, t);
+}
+
+// Whether each member of `t` that has free variables is also a member of `u`.
+static int keeps_open_members(jl_value_t *t, jl_value_t *u) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(t))
+        return keeps_open_members(((jl_uniontype_t*)t)->a, u) && keeps_open_members(((jl_uniontype_t*)t)->b, u);
+    return !jl_has_free_typevars(t) || has_member(u, t);
+}
+
+// The parameters of a tuple type that contains the tuple types `a` and `b`.
+static jl_svec_t *join_params(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
+{
+    size_t la = jl_nparams(a), lb = jl_nparams(b);
+    int xa = la > 0 && jl_is_vararg(jl_tparam(a, la - 1)), xb = lb > 0 && jl_is_vararg(jl_tparam(b, lb - 1));
+    size_t fa = la - xa, fb = lb - xb, n = fa < fb ? fa : fb;
+    int same_tail = fa == fb && ((!xa && !xb) || (xa && xb && obviously_egal(jl_tparam(a, fa), jl_tparam(b, fb))));
+    jl_value_t *tail = NULL;
+    jl_svec_t *ps = NULL;
+    JL_GC_PUSH2(&tail, &ps);
+    if (same_tail) {
+        tail = xa ? jl_tparam(a, fa) : NULL;
+    }
+    else {
+        tail = jl_bottom_type;
+        for (int side = 0; side < 2; side++) {
+            jl_value_t *t = side ? b : a;
+            for (size_t i = n; i < jl_nparams(t); i++) {
+                jl_value_t *p = jl_tparam(t, i);
+                jl_value_t *ts[2] = { tail, jl_is_vararg(p) ? jl_unwrap_vararg(p) : p };
+                tail = jl_type_union(ts, 2);
             }
         }
-        jl_value_t *ans = switch_union_tuple(ua->body, b);
-        if (ans == NULL)
-            return NULL;
-        JL_GC_PUSH1(&ans);
-        ans = jl_type_unionall(ua->var, ans);
-        JL_GC_POP();
-        return ans;
+        tail = (jl_value_t*)jl_wrap_vararg(tail, NULL, 1, 0);
     }
-    if (jl_is_unionall(b)) {
-        jl_value_t *ans = switch_union_tuple(a, ((jl_unionall_t*)b)->body);
-        if (ans == NULL)
-            return NULL;
-        JL_GC_PUSH1(&ans);
-        ans = jl_type_unionall(((jl_unionall_t*)b)->var, ans);
-        JL_GC_POP();
-        return ans;
+    ps = jl_alloc_svec(n + (tail != NULL));
+    for (size_t i = 0; i < n; i++) {
+        jl_value_t *ts[2] = { jl_tparam(a, i), jl_tparam(b, i) };
+        jl_svecset(ps, i, jl_type_union(ts, 2));
     }
-    if (jl_is_uniontype(a)) {
-        a = switch_union_tuple(((jl_uniontype_t*)a)->a, ((jl_uniontype_t*)a)->b);
-        if (a == NULL)
-            return NULL;
-        JL_GC_PUSH1(&a);
-        jl_value_t *ans = switch_union_tuple(a, b);
-        JL_GC_POP();
-        return ans;
-    }
-    if (jl_is_uniontype(b)) {
-        b = switch_union_tuple(((jl_uniontype_t*)b)->a, ((jl_uniontype_t*)b)->b);
-        if (b == NULL)
-            return NULL;
-        JL_GC_PUSH1(&b);
-        jl_value_t *ans = switch_union_tuple(a, b);
-        JL_GC_POP();
-        return ans;
-    }
-    if (!jl_is_tuple_type(a) || !jl_is_tuple_type(b)) {
-        return NULL;
-    }
-    if (jl_nparams(a) != jl_nparams(b) || jl_is_va_tuple((jl_datatype_t*)a) ||
-            jl_is_va_tuple((jl_datatype_t*)b)) {
-        return NULL;
-    }
-    jl_svec_t *vec = jl_alloc_svec(jl_nparams(a));
-    JL_GC_PUSH1(&vec);
-    for (int i = 0; i < jl_nparams(a); i++) {
-        jl_value_t *ts[2];
-        ts[0] = jl_tparam(a, i);
-        ts[1] = jl_tparam(b, i);
-        jl_svecset(vec, i, jl_type_union(ts, 2));
-    }
-    jl_value_t *ans = jl_apply_tuple_type(vec, 1);
+    if (tail != NULL)
+        jl_svecset(ps, n, tail);
     JL_GC_POP();
-    return ans;
+    return ps;
+}
+
+// Whether `v` may stand for a variable of `a` and one of `b` at once in their joined parameters `ps`:
+// if it can be diagonal there, no member of one may cover a member of the other, as `v` may then be
+// used more often than before.
+static int can_share_var(jl_value_t *a, jl_value_t *b, jl_svec_t *ps, jl_tvar_t *v) JL_NOTSAFEPOINT
+{
+    size_t n = jl_svec_len(ps);
+    for (size_t i = 0; i < n; i++) {
+        if (var_occurs_invariant(jl_svecref(ps, i), v))
+            return 1;
+    }
+    for (int side = 0; side < 2; side++) {
+        jl_value_t *t = side ? b : a;
+        for (size_t i = 0; i < jl_nparams(t); i++) {
+            jl_value_t *p = jl_tparam(t, i), *u = jl_svecref(ps, i < n ? i : n - 1);
+            p = jl_is_vararg(p) ? jl_unwrap_vararg(p) : p;
+            u = jl_is_vararg(u) ? jl_unwrap_vararg(u) : u;
+            if (jl_has_typevar(u, v) && !keeps_open_members(p, u))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+// A tuple type that contains the tuple types `a` and `b`.
+static jl_value_t *join_signatures(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
+{
+    jl_array_t *va = NULL, *vb = NULL, *unused = NULL;
+    jl_value_t *t = NULL;
+    jl_svec_t *ps = NULL;
+    JL_GC_PUSH7(&a, &b, &va, &vb, &unused, &t, &ps);
+    va = jl_alloc_vec_any(0);
+    vb = jl_alloc_vec_any(0);
+    for (; jl_is_unionall(a); a = ((jl_unionall_t*)a)->body) {
+        a = (jl_value_t*)jl_rename_unionall((jl_unionall_t*)a);
+        jl_array_ptr_1d_push(va, (jl_value_t*)((jl_unionall_t*)a)->var);
+    }
+    unused = jl_array_copy(va);
+    size_t na = jl_array_nrows(va);
+    while (jl_is_unionall(b)) {
+        jl_tvar_t *vj = ((jl_unionall_t*)b)->var;
+        t = NULL;
+        for (size_t i = 0; i < na; i++) {
+            jl_tvar_t *vi = (jl_tvar_t*)jl_array_ptr_ref(unused, i);
+            if (vi == NULL || !obviously_egal(vi->lb, vj->lb) || !obviously_egal(vi->ub, vj->ub))
+                continue;
+            t = jl_instantiate_unionall((jl_unionall_t*)b, (jl_value_t*)vi);
+            ps = join_params(a, jl_unwrap_unionall(t));
+            if (can_share_var(a, jl_unwrap_unionall(t), ps, vi)) {
+                jl_array_ptr_set(unused, i, NULL);
+                break;
+            }
+            t = NULL;
+        }
+        if (t == NULL) {
+            b = (jl_value_t*)jl_rename_unionall((jl_unionall_t*)b);
+            jl_array_ptr_1d_push(vb, (jl_value_t*)((jl_unionall_t*)b)->var);
+            t = ((jl_unionall_t*)b)->body;
+        }
+        b = t;
+    }
+    ps = join_params(a, b);
+    t = jl_apply_tuple_type(ps, 1);
+    t = wrap_vars(t, vb);
+    t = wrap_vars(t, va);
+    JL_GC_POP();
+    return t;
+}
+
+// `t` itself if it is a tuple type, else one that contains every tuple type in the union `t`,
+// or NULL if there is something else in it.
+static jl_value_t *single_signature(jl_value_t *t JL_PROPAGATES_ROOT) JL_CANSAFEPOINT
+{
+    jl_value_t *body = jl_unwrap_unionall(t);
+    if (jl_is_datatype(body))
+        return jl_is_tuple_type(body) ? t : NULL;
+    if (!jl_is_uniontype(body))
+        return NULL;
+    jl_array_t *vars = NULL;
+    jl_value_t *a = NULL, *b = NULL;
+    JL_GC_PUSH3(&vars, &a, &b);
+    vars = jl_alloc_vec_any(0);
+    open_vars(t, vars);
+    a = wrap_vars(((jl_uniontype_t*)body)->a, vars);
+    a = single_signature(a);
+    b = wrap_vars(((jl_uniontype_t*)body)->b, vars);
+    b = single_signature(b);
+    a = a && b ? join_signatures(a, b) : NULL;
+    JL_GC_POP();
+    return a;
 }
 
 // `a` might have a non-empty intersection with some concrete type b even if !(a<:b) and !(b<:a)
@@ -6899,15 +6986,9 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         // even if `intersect` produced one
         if (jl_is_tuple_type(jl_unwrap_unionall(a)) && jl_is_tuple_type(jl_unwrap_unionall(b)) &&
             !jl_is_datatype(jl_unwrap_unionall(*ans))) {
-            jl_value_t *ans_unwrapped = jl_unwrap_unionall(*ans);
-            JL_GC_PUSH1(&ans_unwrapped);
-            if (jl_is_uniontype(ans_unwrapped)) {
-                ans_unwrapped = switch_union_tuple(((jl_uniontype_t*)ans_unwrapped)->a, ((jl_uniontype_t*)ans_unwrapped)->b);
-                if (ans_unwrapped != NULL) {
-                    *ans = jl_rewrap_unionall_(ans_unwrapped, *ans);
-                }
-            }
-            JL_GC_POP();
+            jl_value_t *single = single_signature(*ans);
+            if (single != NULL)
+                *ans = single;
             if (!jl_is_datatype(jl_unwrap_unionall(*ans))) {
                 // Bail: caller can't handle a non-datatype here. The env computed
                 // by `intersect` is meaningless after this assignment, but the

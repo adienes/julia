@@ -4027,3 +4027,13 @@ end
     B = Tuple{Ref{V},Ref{S}} where {S,V<:Tuple{Union{Tuple,Ref{<:Ref},Vector,S},Union{Integer,Ref{S},Tuple{S},Ref},Union{Tuple,Tuple{S,Any},Ref,S}}}
     @test A <: B
 end
+
+@testset "joined signatures keep their variables linked" begin
+    let X = Tuple{Any,Tuple{S,T}} where {T<:Integer,S<:T}, Y = Tuple{Union{Int,T},T} where T
+        for I in (typeintersect(X, Y), typeintersect(Y, X))
+            @test Tuple{Int,Tuple{Int,Int}} <: I
+            @test Tuple{Tuple{Int8,Int8},Tuple{Int8,Int8}} <: I
+            @test !(Tuple{Tuple{Int8,Int8},Tuple{Int,Int}} <: I)
+        end
+    end
+end

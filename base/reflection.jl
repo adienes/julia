@@ -1282,13 +1282,15 @@ function isambiguous(m1::Method, m2::Method; ambiguous_bottom::Bool=false)
         ti2 = typeintersect(m2.sig, m1.sig)
         if ti2 <: m1.sig && ti2 <: m2.sig
             ti = ti2
-        elseif ti != ti2
-            # TODO: this would be the more correct way to handle this case, but
-            #       people complained so we don't do it
-            #inner(ti2) || return false # report that the type system failed to decide if it was ambiguous by saying they definitely are
-            return false # report that the type system failed to decide if it was ambiguous by saying they definitely are not
         else
-            return false # report that the type system failed to decide if it was ambiguous by saying they definitely are not
+            return any(((m1.sig, m2.sig), (m2.sig, m1.sig))) do (a, b)
+                exact = ccall(:jl_intersect_types, Any, (Any, Any), a, b)
+                members = unwrap_unionall(exact)
+                return members isa Union && any(uniontypes(members)) do t
+                    t = rewrap_unionall(t, exact)
+                    return t <: m1.sig && t <: m2.sig && inner(t)
+                end
+            end
         end
     end
     inner(ti) || return false
