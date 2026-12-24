@@ -3750,6 +3750,16 @@ static jl_value_t *inst_tuple_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_
     return t;
 }
 
+// Whether a value that `env` puts into the body of `u` mentions the variable that `u` binds.
+static int captures_value(jl_unionall_t *u, jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    for (; env != NULL; env = env->prev) {
+        if (env->var != u->var && jl_has_typevar(env->val, u->var) && jl_has_typevar(u->body, env->var))
+            return 1;
+    }
+    return 0;
+}
+
 // `nothrow` means that when type checking fails, the type instantiation should
 // return `NULL` instead of immediately throwing an error. If `nothrow` == 2 then
 // we further assume that the imprecise instantiation for non invariant parameters
@@ -3790,7 +3800,7 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
                 else
                     t = NULL;
             }
-            else if (lb != ua->var->lb || var != ua->var->ub) {
+            else if (lb != ua->var->lb || var != ua->var->ub || captures_value(ua, env)) {
                 var = (jl_value_t*)jl_new_typevar(ua->var->name, lb, var);
             }
             else {

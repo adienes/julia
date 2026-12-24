@@ -3930,3 +3930,25 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+@testset "a term keeps its variables below another `where`" begin
+    S = TypeVar(:S)
+    A = TypeVar(:A)
+    P = UnionAll(A, UnionAll(S, Tuple{Ref{S}, A}))
+    @test UnionAll(S, P{S}) == Tuple{Ref{B}, C} where {B, C}
+    X = UnionAll(S, UnionAll(A, Tuple{Ref{S}, Ref{A}, Ref{UnionAll(S, Tuple{Ref{S}, A})}}))
+    Y = Tuple{Ref{V}, Ref{V}, Any} where V
+    w = Tuple{Ref{Int}, Ref{Int}, Ref{Tuple{Ref{B}, Int} where B}}
+    @test w <: X && w <: Y
+    @test w <: typeintersect(X, Y)
+    @test w <: typeintersect(Y, X)
+    for tail in (M -> NTuple{M, Int}, M -> Tuple{Int, Vararg{Int, M}})
+        X = UnionAll(S, UnionAll(A, Tuple{Ref{NTuple{S, Int}}, Ref{A}, Ref{UnionAll(S, Tuple{Ref{NTuple{S, Int}}, A})}}))
+        Y = Tuple{Ref{tail(M)}, Ref{tail(M)}, Any} where M
+        t = Tuple{Int, Int}
+        w = Tuple{Ref{t}, Ref{t}, Ref{Tuple{Ref{NTuple{B, Int}}, t} where B}}
+        @test w <: X && w <: Y
+        @test w <: typeintersect(X, Y)
+        @test w <: typeintersect(Y, X)
+    end
+end
