@@ -900,7 +900,7 @@ function test_intersection()
             X = Tuple{Ptr{Bptr}, Ptr{Ptr{Bptr}}}
 
             @test X <: A1 && X <: A2
-            @test_broken X <: I
+            @test X <: I
         end
     end
 
@@ -4241,5 +4241,52 @@ end
         Y = Tuple{Ref{K}} where K<:(Union{Tuple{Val{1}, Ref{S}}, Tuple{Val{2}, Ref{S}}} where S)
         @testmember(X, Y, Tuple{Ref{Tuple{Union{Val{1}, Val{2}}, Union{Ref{Int}, Ref{String}}}}})
         @testmember(X, Y, Tuple{Ref{Tuple{Union{Val{1}, Val{2}}, Union{Ref{Int}, Ref{String}, Ref{Symbol}}}}})
+    end
+end
+
+@testset "variables that their own bounds lead back to" begin
+    # solved by `Ref{Ref}`, by `Tuple{}` and by `Val{Union{}}`
+    @testmember(Tuple{Ref{T}, Ref{Ref{Union{Ref, T}}}} where T, Tuple{Ref{V}, Ref{V}} where V,
+                Tuple{Ref{Ref{Ref}}, Ref{Ref{Ref}}})
+    @testmember(Tuple{Ref{T}, Ref{Ref{Union{Ref, Val, T}}}} where T, Tuple{Ref{V}, Ref{V}} where V,
+                Tuple{Ref{Ref{Union{Ref, Val}}}, Ref{Ref{Union{Ref, Val}}}})
+    @testmember(Tuple{Ref{T}, Ref{NTuple{N, T}}} where {T, N}, Tuple{Ref{V}, Ref{V}} where V,
+                Tuple{Ref{Tuple{}}, Ref{Tuple{}}})
+    @testmember(Tuple{Ref{Val{S}}, Ref{Union{S, T}}} where {T, S<:Val{T}}, Tuple{Ref{V}, Ref{V}} where V,
+                Tuple{Ref{Val{Union{}}}, Ref{Val{Union{}}}})
+    m = Module()
+    @eval m begin
+        abstract type P{T} end
+        struct Q <: P{Q} end
+        f(::Pair{X, Y}) where {Y, X<:P{Y}} = 1
+        g(p::Pair{V, V}) where {V} = f(p)
+    end
+    @testmember(Pair{X, Y} where {Y, X<:m.P{Y}}, Pair{V, V} where V, Pair{m.Q, m.Q})
+    @test Base.infer_return_type(m.g, Tuple{Pair{V, V} where V}) == Int
+end
+
+@testset "a variable closed in its own bound is not diagonal" begin
+    let U = Union{Real, Tuple{Int, Float64}}
+        @testmember(Pair{T, S} where {S, T<:Union{Real, Tuple{S, S}}}, Pair{V, V} where V, Pair{U, U})
+    end
+end
+
+@testset "a tuple of a length to be found can be empty" begin
+    @testmember(Tuple{Ref{S},Ref{S}} where S, Tuple{Ref{NTuple{N,T}},Ref{T}} where {T,N}, Tuple{Ref{Tuple{}},Ref{Tuple{}}})
+    @testmember(Tuple{Ref{S},Ref{S},Ref{T}} where {S,T<:S}, Tuple{Ref{NTuple{N,T}},Ref{T},Ref{T}} where {T,N},
+                Tuple{Ref{Tuple{}},Ref{Tuple{}},Ref{Tuple{}}})
+end
+
+@testset "a circle in a lower bound" begin
+    W = TypeVar(:W)
+    T = TypeVar(:T)
+    Y = Tuple{Ref{V}, Ref{A}, Ref{V}} where {V, A>:Ref{V}}
+    t = Tuple{Ref{Q}, Any} where Q
+    w = Tuple{Ref{t}, Ref{Any}, Ref{t}}
+    for X in (Tuple{Ref{T}, Ref{W}, Ref{Tuple{Ref{Q}, W} where Q}} where {W, T},
+              UnionAll(W, UnionAll(T, Tuple{Ref{T}, Ref{W}, Ref{UnionAll(T, Tuple{Ref{T}, W})}})))
+        @test w <: X && w <: Y
+        @test w <: typeintersect(X, Y)
+        @test w <: typeintersect(Y, X)
     end
 end
