@@ -4120,3 +4120,10 @@ end
     @test !Base.has_free_typevars(typeintersect(Y, X))
     @testmember(X, Y, Tuple{Ref{Tuple{String, Int, Int, String, Union{Tuple{Vector{Real}}, Vector{Int}}}}, Tuple{Ref{Int}, Ref{String}}})
 end
+
+@testset "each arm of a union in an invariant parameter meets a fresh inner variable" begin
+    Q(U) = Ref{V} where V<:(Ref{T} where T<:U)
+    @testmember(Tuple{Ref{Int}, Ref{Q(W)}} where W,
+                Tuple{Ref{K}, Ref{Union{Ref{Ref{K}}, Q(Any)}}} where K,
+                Tuple{Ref{Int}, Ref{Q(Any)}})
+end
