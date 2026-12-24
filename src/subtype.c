@@ -423,9 +423,18 @@ static int current_env_length(jl_stenv_t *e)
     return len;
 }
 
-// Per-var saved env layout:
-// [occurs, occurs_inv, occurs_cov, cov_diag, max_offset, lb_certainty, lb_required, lb_spell, pinned].
-#define JL_SAVEDENV_BYTES_PER_VAR 9
+// The state of a variable that `save_env` keeps besides its bounds.
+typedef struct {
+    int8_t occurs;
+    int8_t occurs_inv;
+    int8_t occurs_cov;
+    int8_t cov_diag;
+    int8_t max_offset;
+    int8_t lb_certainty;
+    int8_t lb_required;
+    int8_t lb_spell;
+    int8_t pinned;
+} jl_savedvar_t;
 
 // Combined covariance count used for diagonal-rule decisions: the max of the
 // counter for the current consistency-check scope and the largest count
@@ -437,9 +446,9 @@ static inline int8_t cov_count(const jl_varbinding_t *vb) JL_NOTSAFEPOINT
 }
 
 typedef struct {
-    int8_t *buf;
+    jl_savedvar_t *vars;
     int rdepth;
-    int8_t _space[72]; // == 8 * JL_SAVEDENV_BYTES_PER_VAR
+    jl_savedvar_t _space[8];
     jl_gcframe_t gcframe;
     jl_value_t *roots[24]; // == 8 * 3 (lb, ub, innervars)
 } jl_savedenv_t;
@@ -482,23 +491,25 @@ static void re_save_env(jl_stenv_t *e, jl_savedenv_t *se, int root)
         }
     }
     jl_varbinding_t *v = e->vars;
-    int i = 0, j = 0;
+    jl_savedvar_t *s = se->vars;
+    int i = 0;
     while (v != NULL) {
         if (root) {
             set_env_root(sv, &roots[i++], v->lb);
             set_env_root(sv, &roots[i++], v->ub);
             set_env_root(sv, &roots[i++], (jl_value_t*)v->innervars);
         }
-        se->buf[j++] = v->occurs;
-        se->buf[j++] = v->occurs_inv;
-        se->buf[j++] = v->occurs_cov;
-        se->buf[j++] = v->cov_diag;
-        se->buf[j++] = v->max_offset;
-        se->buf[j++] = v->lb_certainty;
-        se->buf[j++] = v->lb_required;
-        se->buf[j++] = v->lb_spell;
-        se->buf[j++] = v->pinned;
+        s->occurs = v->occurs;
+        s->occurs_inv = v->occurs_inv;
+        s->occurs_cov = v->occurs_cov;
+        s->cov_diag = v->cov_diag;
+        s->max_offset = v->max_offset;
+        s->lb_certainty = v->lb_certainty;
+        s->lb_required = v->lb_required;
+        s->lb_spell = v->lb_spell;
+        s->pinned = v->pinned;
         v = v->prev;
+        s++;
     }
     assert(i == nroots); (void)nroots;
     se->rdepth = e->Runions.depth;
@@ -529,9 +540,9 @@ static void alloc_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_CANSAFEPOIN
             ct->gcstack = &se->gcframe;
         }
     }
-    se->buf = (len > 8 ? (int8_t*)malloc_s(len * JL_SAVEDENV_BYTES_PER_VAR) : se->_space);
+    se->vars = (len > 8 ? (jl_savedvar_t*)malloc_s(len * sizeof(jl_savedvar_t)) : se->_space);
 #ifdef __clang_gcanalyzer__
-    memset(se->buf, 0, len * JL_SAVEDENV_BYTES_PER_VAR);
+    memset(se->vars, 0, len * sizeof(jl_savedvar_t));
 #endif
 }
 
@@ -552,9 +563,9 @@ static void free_env(jl_savedenv_t *se) JL_NOTSAFEPOINT
         JL_GC_POP();
 #endif
     }
-    if (se->buf != se->_space)
-        free(se->buf);
-    se->buf = NULL;
+    if (se->vars != se->_space)
+        free(se->vars);
+    se->vars = NULL;
     se->gcframe.nroots = 0;
 }
 
@@ -587,23 +598,25 @@ static void restore_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_NOTSAFEPO
         }
     }
     jl_varbinding_t *v = e->vars;
-    int i = 0, j = 0;
+    jl_savedvar_t *s = se->vars;
+    int i = 0;
     while (v != NULL) {
         if (root) {
             v->lb = roots[i++];
             v->ub = roots[i++];
             v->innervars = (jl_array_t*)roots[i++];
         }
-        v->occurs = se->buf[j++];
-        v->occurs_inv = se->buf[j++];
-        v->occurs_cov = se->buf[j++];
-        v->cov_diag = se->buf[j++];
-        v->max_offset = se->buf[j++];
-        v->lb_certainty = se->buf[j++];
-        v->lb_required = se->buf[j++];
-        v->lb_spell = se->buf[j++];
-        v->pinned = se->buf[j++];
+        v->occurs = s->occurs;
+        v->occurs_inv = s->occurs_inv;
+        v->occurs_cov = s->occurs_cov;
+        v->cov_diag = s->cov_diag;
+        v->max_offset = s->max_offset;
+        v->lb_certainty = s->lb_certainty;
+        v->lb_required = s->lb_required;
+        v->lb_spell = s->lb_spell;
+        v->pinned = s->pinned;
         v = v->prev;
+        s++;
     }
     assert(i == nroots); (void)nroots;
     e->Runions.depth = se->rdepth;
@@ -1115,22 +1128,21 @@ static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
         roots = se->roots;
     }
     jl_varbinding_t *v = e->vars;
-    int i = 0, j = 2;
+    jl_savedvar_t *s = se->vars;
+    int i = 0;
     while (v != NULL) {
         assert(roots != NULL);
         if (v->existential) {
             if (v->lb != roots[i] || v->ub != roots[i + 1])
                 return 0; // check if bounds changed
-            int8_t saved_cov = se->buf[j];     // saved occurs_cov
-            int8_t saved_diag = se->buf[j+1];  // saved cov_diag
-            int8_t saved_max = saved_cov > saved_diag ? saved_cov : saved_diag;
+            int8_t saved_max = s->occurs_cov > s->cov_diag ? s->occurs_cov : s->cov_diag;
             if (cov_count(v) > saved_max && saved_max <= 1 && is_leaf_typevar(v->var) && !vb_body_occurs_inv(v))
                 return 0; // check if a variable came closer to being diagonal
-            if (v->lb_required != se->buf[j+4])
+            if (v->lb_required != s->lb_required)
                 return 0; // check if envout constrainedness changed
         }
         i += 3; // lb, ub, innervars
-        j += JL_SAVEDENV_BYTES_PER_VAR;
+        s++;
         v = v->prev;
     }
     return 1;
@@ -6770,7 +6782,8 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
     }
     assert(nroots == current_env_length(e) * 3);
     assert(nroots % 3 == 0);
-    int m = 0, n = 0;
+    jl_savedvar_t *s = me->vars;
+    int n = 0;
     jl_varbinding_t *v = e->vars;
     while (v != NULL) {
         jl_value_t *b0, *b1, *b2;
@@ -6829,27 +6842,27 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
             }
         }
         // merge occurs/occurs_inv/occurs_cov/cov_diag by max (never decrease)
-        if (v->occurs > me->buf[m])
-            me->buf[m] = v->occurs;
-        if (v->occurs_inv > me->buf[m+1])
-            me->buf[m+1] = v->occurs_inv;
-        if (v->occurs_cov > me->buf[m+2])
-            me->buf[m+2] = v->occurs_cov;
-        if (v->cov_diag > me->buf[m+3])
-            me->buf[m+3] = v->cov_diag;
+        if (v->occurs > s->occurs)
+            s->occurs = v->occurs;
+        if (v->occurs_inv > s->occurs_inv)
+            s->occurs_inv = v->occurs_inv;
+        if (v->occurs_cov > s->occurs_cov)
+            s->occurs_cov = v->occurs_cov;
+        if (v->cov_diag > s->cov_diag)
+            s->cov_diag = v->cov_diag;
         // merge max_offset by min
-        if (!v->intersected && v->max_offset < me->buf[m+4])
-            me->buf[m+4] = v->max_offset;
+        if (!v->intersected && v->max_offset < s->max_offset)
+            s->max_offset = v->max_offset;
         // required lower-bound evidence must hold for every merged branch
         if (!v->lb_required)
-            me->buf[m+6] = 0;
+            s->lb_required = 0;
         // the merged binding's spelling is only as authoritative as its
         // weakest contributor
-        if (v->lb_spell < me->buf[m+7])
-            me->buf[m+7] = v->lb_spell;
+        if (v->lb_spell < s->lb_spell)
+            s->lb_spell = v->lb_spell;
         if (!v->pinned)
-            me->buf[m+8] = 0;
-        m = m + JL_SAVEDENV_BYTES_PER_VAR;
+            s->pinned = 0;
+        s++;
         n = n + 3;
         v = v->prev;
     }
