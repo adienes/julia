@@ -4085,3 +4085,11 @@ end
                 Tuple{B,Tuple{Any,T},Tuple{Int,Int8}} where {T<:Integer,B<:Tuple{T,Any}},
                 Tuple{Tuple{Int,Int8},Tuple{Int,Int8},Tuple{Int,Int8}})
 end
+
+@testset "inner variables moved between bindings stay bound" begin
+    X = Tuple{Ref{Tuple{T2, Union{Int, T1}, T1, T2, Union{Tuple{Vector{Real}}, Vector{T1}}}}, Tuple{Ref{T1}, Ref{T2}}} where {T1, T2}
+    Y = Tuple{Ref{K}, Tuple} where K<:(Tuple{String, Real, S1, S2, Union{Tuple{Vector{Real}}, Vector{Union{Int, S1}}}} where {S1, S2})
+    @test !Base.has_free_typevars(typeintersect(X, Y))
+    @test !Base.has_free_typevars(typeintersect(Y, X))
+    @testmember(X, Y, Tuple{Ref{Tuple{String, Int, Int, String, Union{Tuple{Vector{Real}}, Vector{Int}}}}, Tuple{Ref{Int}, Ref{String}}})
+end

@@ -228,15 +228,38 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
 // state manipulation utilities
 
 // look up a type variable in an environment
-static int binding_has_innervar(jl_varbinding_t *b, jl_tvar_t *v) JL_NOTSAFEPOINT
+static int array_ptr_contains(jl_array_t *a, jl_value_t *v) JL_NOTSAFEPOINT
 {
-    if (b->innervars == NULL)
-        return 0;
-    for (size_t i = 0; i < jl_array_len(b->innervars); i++) {
-        if ((jl_tvar_t*)jl_array_ptr_ref(b->innervars, i) == v)
+    for (size_t i = 0; i < jl_array_nrows(a); i++) {
+        if (jl_array_ptr_ref(a, i) == v)
             return 1;
     }
     return 0;
+}
+
+static int binding_has_innervar(jl_varbinding_t *b, jl_tvar_t *v) JL_NOTSAFEPOINT
+{
+    return b->innervars != NULL && array_ptr_contains(b->innervars, (jl_value_t*)v);
+}
+
+// `innervars` arrays are replaced, never changed in place
+static jl_array_t *innervars_resized(jl_array_t *old, size_t n) JL_CANSAFEPOINT
+{
+    jl_array_t *a = jl_alloc_array_1d(jl_array_any_type, n);
+    size_t len = old == NULL ? 0 : jl_array_nrows(old);
+    for (size_t i = 0; i < n && i < len; i++)
+        jl_array_ptr_set(a, i, jl_array_ptr_ref(old, i));
+    return a;
+}
+
+static void append_innervar(jl_varbinding_t *b, jl_value_t *v) JL_CANSAFEPOINT
+{
+    size_t len = b->innervars == NULL ? 0 : jl_array_nrows(b->innervars);
+    JL_GC_PUSH1(&v);
+    jl_array_t *a = innervars_resized(b->innervars, len + 1);
+    jl_array_ptr_set(a, len, v);
+    b->innervars = a;
+    JL_GC_POP();
 }
 
 static void push_innervar(jl_varbinding_t *b, jl_value_t *v) JL_CANSAFEPOINT
@@ -244,9 +267,7 @@ static void push_innervar(jl_varbinding_t *b, jl_value_t *v) JL_CANSAFEPOINT
     assert(jl_is_typevar(v));
     if (binding_has_innervar(b, (jl_tvar_t*)v))
         return;
-    if (b->innervars == NULL)
-        b->innervars = jl_alloc_array_1d(jl_array_any_type, 0);
-    jl_array_ptr_1d_push(b->innervars, v);
+    append_innervar(b, v);
 }
 
 #ifndef __clang_gcanalyzer__
@@ -4591,12 +4612,10 @@ static jl_value_t *bound_var_below(jl_tvar_t *tv, jl_varbinding_t *bb, jl_stenv_
         return jl_box_long(blb - offset);
     }
     if (offset > 0) {
-        if (bb->innervars == NULL)
-            bb->innervars = jl_alloc_array_1d(jl_array_any_type, 0);
         jl_value_t *ntv = NULL;
         JL_GC_PUSH1(&ntv);
         ntv = (jl_value_t *)jl_new_typevar(tv->name, jl_bottom_type, (jl_value_t *)jl_any_type);
-        jl_array_ptr_1d_push(bb->innervars, ntv);
+        append_innervar(bb, ntv);
         JL_GC_POP();
         return ntv;
     }
@@ -5494,22 +5513,21 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             icount++;
         }
         if (root != vb) icount--;
-        if (root->innervars != NULL) {
-            jl_array_t *rinnervars = root->innervars;
-            JL_GC_PROMISE_ROOTED(rinnervars);
-            size_t len = jl_array_nrows(rinnervars);
-            if (icount > len)
-                jl_array_grow_end(rinnervars, icount - len);
-            if (icount < len)
-                jl_array_del_end(rinnervars, len - icount);
-        }
-        else if (icount > 0) {
-            root->innervars = jl_alloc_array_1d(jl_array_any_type, icount);
-        }
+        size_t len = root->innervars == NULL ? 0 : jl_array_nrows(root->innervars);
+        int same = icount == len;
         btemp = allvars;
-        for (size_t i = icount; i > 0; i--) {
-            jl_array_ptr_set(root->innervars, i - 1, (jl_value_t*)*btemp->var);
+        for (size_t i = icount; i > 0 && same; i--) {
+            same = jl_array_ptr_ref(root->innervars, i - 1) == (jl_value_t*)*btemp->var;
             btemp = btemp->next;
+        }
+        if (!same) {
+            jl_array_t *rinnervars = jl_alloc_array_1d(jl_array_any_type, icount);
+            btemp = allvars;
+            for (size_t i = icount; i > 0; i--) {
+                jl_array_ptr_set(rinnervars, i - 1, (jl_value_t*)*btemp->var);
+                btemp = btemp->next;
+            }
+            root->innervars = rinnervars;
         }
         if (root == vb) break;
         assert(*btemp->var == root->var);
@@ -6753,10 +6771,39 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
         b2 = (jl_value_t*)v->innervars;
         JL_GC_PROMISE_ROOTED(b2); // clang-sagc doesn't know the fields of this are stack GC roots
         if (b2 && b1 != b2) {
-            if (b1)
-                jl_array_ptr_1d_append((jl_array_t*)b1, (jl_array_t*)b2);
-            else
+            if (b1) {
+                jl_array_t *a1 = (jl_array_t*)b1, *a2 = (jl_array_t*)b2;
+                size_t l1 = jl_array_nrows(a1), l2 = jl_array_nrows(a2);
+                size_t start = 0;
+                while (start < l1 && start < l2 && jl_array_ptr_ref(a1, start) == jl_array_ptr_ref(a2, start))
+                    start++;
+                if (start == l1) {
+                    if (l2 > l1)
+                        set_env_root(msv, &merged[n+2], b2);
+                }
+                else {
+                    jl_array_t *a = NULL;
+                    JL_GC_PUSH1(&a);
+                    for (size_t i = start; i < l2; i++) {
+                        jl_value_t *iv = jl_array_ptr_ref(a2, i);
+                        if (array_ptr_contains(a ? a : a1, iv))
+                            continue;
+                        if (a == NULL) {
+                            a = innervars_resized(a1, l1 + 1);
+                            jl_array_ptr_set(a, l1, iv);
+                        }
+                        else {
+                            jl_array_ptr_1d_push(a, iv);
+                        }
+                    }
+                    if (a)
+                        set_env_root(msv, &merged[n+2], (jl_value_t*)a);
+                    JL_GC_POP();
+                }
+            }
+            else {
                 set_env_root(msv, &merged[n+2], b2);
+            }
         }
         // merge occurs/occurs_inv/occurs_cov/cov_diag by max (never decrease)
         if (v->occurs > me->buf[m])
