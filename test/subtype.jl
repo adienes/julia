@@ -3952,3 +3952,11 @@ end
         @test w <: typeintersect(Y, X)
     end
 end
+
+@testset "types with their variables in another order are not `===`" begin
+    a, b = TypeVar(:T), TypeVar(:T)
+    X = UnionAll(a, UnionAll(b, Tuple{Val{a},Val{b},Val{a}}))
+    Y = UnionAll(b, UnionAll(a, Tuple{Val{b},Val{b},Val{a}}))
+    @test X !== Y
+    @test UnionAll(a, UnionAll(b, Pair{a,b})) === UnionAll(b, UnionAll(a, Pair{b,a}))
+end

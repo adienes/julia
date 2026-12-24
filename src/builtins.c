@@ -192,9 +192,19 @@ static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_
     return 1;
 }
 
+// Whether each variable that the two sides have bound so far is the same object on both.
+static int binds_same_vars(jl_typeenv_t *env) JL_NOTSAFEPOINT
+{
+    for (; env != NULL; env = env->prev) {
+        if ((jl_value_t*)env->var != env->val)
+            return 0;
+    }
+    return 1;
+}
+
 static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
 {
-    if (a == b)
+    if (a == b && (binds_same_vars(env) || !jl_has_free_typevars((jl_value_t*)a)))
         return 1;
     uintptr_t dtag = jl_typetagof(a);
     if (dtag != jl_typetagof(b))
@@ -214,13 +224,11 @@ static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *en
         return 1;
     }
     if (dtag == jl_tvar_tag << 4) {
-        jl_typeenv_t *pe = env;
-        while (pe != NULL) {
-            if (pe->var == (jl_tvar_t*)a)
-                return pe->val == b;
-            pe = pe->prev;
+        for (jl_typeenv_t *pe = env; pe != NULL; pe = pe->prev) {
+            if (pe->var == (jl_tvar_t*)a || pe->val == b)
+                return pe->var == (jl_tvar_t*)a && pe->val == b;
         }
-        return 0;
+        return a == b;
     }
     if (dtag == jl_unionall_tag << 4) {
         jl_unionall_t *ua = (jl_unionall_t*)a;
