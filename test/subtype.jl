@@ -4037,3 +4037,51 @@ end
         end
     end
 end
+
+# `w` lies in both `X` and `Y`, so it must lie in their intersection
+macro testmember(X, Y, w)
+    esc(quote
+        let X = $X, Y = $Y, w = $w
+            @test w <: X && w <: Y
+            @test w <: typeintersect(X, Y)
+            @test w <: typeintersect(Y, X)
+        end
+    end)
+end
+
+@testset "an intersection does not become diagonal by accident" begin
+    @testmember(Tuple{Real,Tuple{T},Ref{T}} where T<:Integer,
+                Tuple{Union{Ref{T},S},Tuple{T},Ref{S}} where {T<:Integer,S<:T},
+                Tuple{Int,Tuple{UInt8},Ref{Integer}})
+    @testmember(Tuple{Real,Tuple{T},Ref{T}} where T<:Integer,
+                Tuple{S,Tuple{T},Ref{S}} where {T<:Integer,S<:T},
+                Tuple{Int,Tuple{UInt8},Ref{Integer}})
+    @testmember(Tuple{Union{Int,T},S,Tuple{T},Ref{S}} where {T<:Integer,S<:T},
+                Tuple{Int,Real,Tuple{U},Ref{U}} where U<:Integer,
+                Tuple{Int,Int8,Tuple{UInt8},Ref{Integer}})
+    @testmember(Tuple{Any,Real,Tuple{T},Ref{T}} where T<:Integer,
+                Tuple{Ref{B},S,Tuple{T},Ref{S}} where {T<:Integer,S<:T,B<:Tuple{T}},
+                Tuple{Ref{Tuple{Int8}},Int16,Tuple{UInt8},Ref{Integer}})
+    @testmember(Tuple{Tuple{T},Real,Tuple{T},Ref{T}} where T<:Integer,
+                Tuple{A,S,Tuple{U},Ref{S}} where {A<:Tuple{Real},U<:Integer,S<:U},
+                Tuple{Tuple{Int8},Int16,Tuple{UInt8},Ref{Integer}})
+    @testmember(Tuple{Tuple{T},Tuple{Vararg{T}},S,Ref{S}} where {T<:Integer,S<:T},
+                Tuple{Tuple{U},Tuple{},Real,Ref{U}} where U<:Integer,
+                Tuple{Tuple{UInt8},Tuple{},Int,Ref{Integer}})
+    @testmember(Tuple{S,T,Union{Ref{T},Int}} where {T,S<:Tuple{T,T}}, Tuple{Any,Any,Int},
+                Tuple{Tuple{Int,String},Float64,Int})
+    @testmember(Tuple{S,Ref{U},Union{Ref{T},Int}} where {T,U>:T,S<:Tuple{T,T}}, Tuple{Any,Any,Int},
+                Tuple{Tuple{Int,String},Ref{Any},Int})
+end
+
+@testset "a term that takes the place of another one is not diagonal by accident" begin
+    @testmember(Tuple{Ref{P},V,Any,Symbol} where {V>:Int,P<:Tuple{Tuple{Real,Real},V}},
+                Tuple{Ref{Q},Any,String,Any} where {T<:Integer,Q<:(Tuple{Tuple{S1,S2},Any} where {Int8<:S1<:T,Int8<:S2<:T})},
+                Tuple{Ref{Tuple{Tuple{Int,Int8},Int}},Int,String,Symbol})
+    @testmember(Tuple{Tuple{S},T,Ref{K}} where {T,K,Tuple{T,K}<:S<:Tuple{T,Int}},
+                Tuple{Any,Any,Ref{Int}},
+                Tuple{Tuple{Tuple{Int,Int}},Float64,Ref{Int}})
+    @testmember(Tuple{A,A,A} where A,
+                Tuple{B,Tuple{Any,T},Tuple{Int,Int8}} where {T<:Integer,B<:Tuple{T,Any}},
+                Tuple{Tuple{Int,Int8},Tuple{Int,Int8},Tuple{Int,Int8}})
+end
