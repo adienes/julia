@@ -147,7 +147,7 @@ typedef struct jl_varbinding_t {
     // array of typevars that our bounds depend on, whose UnionAlls need to be
     // moved outside ours.
     jl_array_t *innervars;
-    jl_unionall_t *ua;      // the UnionAll, for computing `body_occurs_inv` on demand
+    jl_unionall_t *ua;      // the UnionAll that binds this variable
     struct jl_varbinding_t *prev;
 } jl_varbinding_t;
 
@@ -4867,6 +4867,20 @@ static int check_unsat_bound(jl_value_t *t, jl_tvar_t *v, jl_stenv_t *e) JL_NOTS
 
 static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_value_t *ylb, jl_value_t *yub, jl_stenv_t *e, int flip) JL_CANSAFEPOINT;
 
+static int least_uses(jl_value_t *t, jl_tvar_t *v, int anywhere) JL_NOTSAFEPOINT;
+
+// Whether every type that `bb` binds uses the variable twice and no concrete type lies between its lower bound and `ub`.
+static int no_concrete_value(jl_varbinding_t *bb, jl_value_t *ub, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    if (bb->lb == jl_bottom_type || jl_is_typevar(bb->lb) || !jl_is_type(ub) || least_uses(bb->ua->body, bb->var, 0) < 2)
+        return 0;
+    jl_value_t *lb = widen_Type_if_concrete(bb->lb, e, NULL, 1);
+    JL_GC_PUSH1(&lb);
+    int none = obviously_disjoint(lb, ub, 0);
+    JL_GC_POP();
+    return none;
+}
+
 // The free variables that occur in `t` and not only in bounds, without repetition, in the first `count` entries.
 static jl_array_t *distinct_free_typevars(jl_value_t *t, size_t *count) JL_CANSAFEPOINT
 {
@@ -5063,6 +5077,13 @@ static jl_value_t *intersect_var_(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, in
     bb->constraint_used = 1;
     if (bb->constraintkind == 1) {
         if (!jl_is_some_Type(ub) && !jl_is_uniontype(ub) && !jl_is_unionall(ub)) {
+            if (bb->concrete) {
+                JL_GC_PUSH1(&ub);
+                int none = no_concrete_value(bb, ub, e);
+                JL_GC_POP();
+                if (none)
+                    return jl_bottom_type;
+            }
             // this branch is a fast path if there are no `Type`s and not needed for correctness
             set_bound(&bb->ub, ub, b, e);
             return (jl_value_t*)b;
@@ -5657,12 +5678,13 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
         btemp = btemp->prev;
     }
     u = unalias_unionall(u, e);
-    JL_GC_PUSH1(&u);
+    jl_value_t *res = NULL;
+    JL_GC_PUSH2(&u, &res);
     if (may_capture_free_var(t, u->var, e))
         u = jl_rename_unionall(u);
     vb->var = u->var;
+    vb->ua = u;
     e->vars = vb;
-    jl_value_t *res;
     if (R) {
         e->envidx++;
         res = intersect(t, u->body, e, param);
@@ -5686,7 +5708,7 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
             // stands for its (nonempty) tag-homogeneous slice, so check the
             // tag-widened bound before rejecting (see `widen_Type_if_concrete`)
             jl_value_t *wlb = widen_Type_if_concrete(vb->lb, e, NULL, 1);
-            if (!is_leaf_bound(wlb))
+            if (!is_leaf_bound(wlb) || no_concrete_value(vb, vb->ub, e))
                 res = jl_bottom_type;
         }
     }
@@ -5708,9 +5730,7 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
             res = jl_bottom_type;
         }
         else {
-            JL_GC_PUSH1(&res);
             vb->ub = omit_bad_union(vb->ub, u->var);
-            JL_GC_POP();
             if (vb->ub == jl_bottom_type && (cov_count(vb) || vb->ub != vb->lb))
                 res = jl_bottom_type;
         }
@@ -5807,7 +5827,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     vb.depth0 = e->invdepth;
     vb.prev = e->vars;
     jl_array_t *marks = NULL;
-    JL_GC_PUSH5(&res, &vb.lb, &vb.ub, &vb.innervars, &marks);
+    JL_GC_PUSH6(&res, &vb.lb, &vb.ub, &vb.innervars, &vb.ua, &marks);
     save_env(e, &se, 1);
     if (e->marks == NULL)
         e->marks = marks = jl_alloc_vec_any(0);
@@ -6329,6 +6349,8 @@ static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_valu
         e->vars = vars;
         return ccheck;
     }
+    int8_t *saved_cov = (int8_t*)alloca(current_env_length(e));
+    int nsaved_cov = push_consistency_scope(e->vars, saved_cov);
     jl_savedenv_t se;
     save_env(e, &se, 1);
     // first try normal flip.
@@ -6371,6 +6393,7 @@ static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_valu
     if (ccheck && ((!easy_check1 && jl_has_free_typevars(xlb)) || (!easy_check2 && jl_has_free_typevars(ylb))))
         restore_env(e, &se, 1);
     free_env(&se);
+    pop_consistency_scope(e->vars, saved_cov, nsaved_cov);
     return ccheck;
 }
 
@@ -6751,7 +6774,9 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
     return jl_bottom_type;
 }
 
-static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int count) JL_CANSAFEPOINT
+// Add the environment of a branch to `me`. The branches are alternatives, or members of the elements
+// of a tail if `param` is `PARAM_COVARIANT`.
+static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int count, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     if (count == 0) {
         save_env(e, me, 1);
@@ -6838,15 +6863,23 @@ static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int co
                 set_env_root(msv, &merged[n+2], b2);
             }
         }
-        // merge occurs/occurs_inv/occurs_cov/cov_diag by max (never decrease)
         if (v->occurs > s->occurs)
             s->occurs = v->occurs;
         if (v->occurs_inv > s->occurs_inv)
             s->occurs_inv = v->occurs_inv;
-        if (v->occurs_cov > s->occurs_cov)
-            s->occurs_cov = v->occurs_cov;
-        if (v->cov_diag > s->cov_diag)
-            s->cov_diag = v->cov_diag;
+        if (param != PARAM_COVARIANT) {
+            int8_t occurs_cov = v->cov_diag > 1 ? 2 : v->occurs_cov;
+            int8_t merged_cov = s->cov_diag > 1 ? 2 : s->occurs_cov;
+            s->occurs_cov = occurs_cov < merged_cov ? occurs_cov : merged_cov;
+            if (v->cov_diag < s->cov_diag)
+                s->cov_diag = v->cov_diag;
+        }
+        else {
+            if (v->occurs_cov > s->occurs_cov)
+                s->occurs_cov = v->occurs_cov;
+            if (v->cov_diag > s->cov_diag)
+                s->cov_diag = v->cov_diag;
+        }
         // merge max_offset by min
         if (!v->intersected && v->max_offset < s->max_offset)
             s->max_offset = v->max_offset;
@@ -6882,7 +6915,7 @@ static jl_array_t *set_aside_marks(jl_stenv_t *e, size_t n, jl_array_t *others J
     return others;
 }
 
-static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only)
+static jl_value_t *intersect_branches(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     e->Runions.depth = 0;
     e->Runions.more = 0;
@@ -6896,13 +6929,13 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
     jl_savedenv_t se, me;
     save_env(e, &se, 1);
     int niter = 0, total_iter = 0;
-    is[0] = intersect(x, y, e, PARAM_NONE); // root
+    is[0] = intersect(x, y, e, param); // root
     if (is[0] == jl_bottom_type) {
         restore_env(e, &se, 1);
         forget_marks(e, nmarks);
     }
     else if (!emptiness_only && has_next_union_state(e, 1)) {
-        niter = merge_env(e, &me, &se, niter);
+        niter = merge_env(e, &me, &se, niter, param);
         restore_env(e, &se, 1);
     }
     while (next_union_state(e, 1)) {
@@ -6913,13 +6946,13 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
         e->state_more = 0;
         is[2] = (jl_value_t*)set_aside_marks(e, nmarks, (jl_array_t*)is[2]);
 
-        is[1] = intersect(x, y, e, PARAM_NONE);
+        is[1] = intersect(x, y, e, param);
         if (is[1] == jl_bottom_type) {
             restore_env(e, &se, 1);
             forget_marks(e, nmarks);
         }
         else if (niter > 0 || (!emptiness_only && has_next_union_state(e, 1))) {
-            niter = merge_env(e, &me, &se, niter);
+            niter = merge_env(e, &me, &se, niter, param);
             restore_env(e, &se, 1);
         }
         else {
@@ -6956,6 +6989,11 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
     e->state_more = state_more;
     JL_GC_POP();
     return is[0];
+}
+
+static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only)
+{
+    return intersect_branches(x, y, e, emptiness_only, PARAM_NONE);
 }
 
 // type intersection entry points

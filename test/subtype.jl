@@ -4133,3 +4133,17 @@ end
                 Tuple{Union{Ref,Set},Int,Union{Ref,Vector{String}}},
                 Tuple{Set{Int},Int,Ref{Int}})
 end
+
+@testset "a variable used in the bound of another is not diagonal" begin
+    f(::Int, ::T, ::Type{<:Tuple{T}}) where {T} = 1
+    @test f(1, 1, Tuple{Integer}) == 1
+    @test length(methods(f, Tuple{Any,Int,Type{Tuple{Integer}}})) == 1
+    @test Base.infer_return_type(f, Tuple{Any,Int,Type{Tuple{Integer}}}) === Int
+    @testmember(Tuple{Int,T,Ref{<:Tuple{T}}} where T, Tuple{Any,Int,Ref{Tuple{Integer}}}, Tuple{Int,Int,Ref{Tuple{Integer}}})
+    @test typeintersect(Tuple{Int,Ref{<:Tuple{T,T}}} where T, Tuple{Any,Ref{Tuple{Integer,Integer}}}) === Union{}
+end
+
+@testset "no concrete type between the bounds of a diagonal variable" begin
+    @test typeintersect(Tuple{T,T} where T>:Vector{Int}, Tuple{Any,AbstractString}) === Union{}
+    @test typeintersect(Tuple{Any,AbstractString}, Tuple{T,T} where T>:Vector{Int}) === Union{}
+end
