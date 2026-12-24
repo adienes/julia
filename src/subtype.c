@@ -5832,8 +5832,46 @@ static int has_typevar_via_flatten_env(jl_value_t *x, jl_tvar_t *t, jl_ivarbindi
 static void check_diagonal(jl_value_t *t, jl_varbinding_t *troot, jl_param_pos_t param) JL_NOTSAFEPOINT;
 static jl_value_t *insert_nondiagonal(jl_value_t *type, jl_varbinding_t *troot, int widen2ub) JL_CANSAFEPOINT;
 
-// Put `where var` around `t`. Where `t` reads as diagonal in `var` although no input
-// demands it, the uses of `var` get variables of their own.
+// Whether a larger value of `v` makes `t` larger.
+static int grows_with(jl_value_t *t, jl_tvar_t *v) JL_NOTSAFEPOINT
+{
+    if (t == (jl_value_t*)v || !jl_has_typevar(t, v))
+        return 1;
+    if (jl_is_uniontype(t))
+        return grows_with(((jl_uniontype_t*)t)->a, v) && grows_with(((jl_uniontype_t*)t)->b, v);
+    if (jl_is_vararg(t))
+        return jl_unwrap_vararg_num(t) != (jl_value_t*)v && grows_with(jl_unwrap_vararg(t), v);
+    if (!jl_is_tuple_type(t))
+        return 0;
+    for (size_t i = 0; i < jl_nparams(t); i++) {
+        if (!grows_with(jl_tparam(t, i), v))
+            return 0;
+    }
+    return 1;
+}
+
+// Whether `v` occurs in `t` only in upper bounds, of variables bound around all of `t`, that grow with it,
+// and does not have to be concrete there if `may_be_diagonal`.
+static int only_bounds_outer_vars(jl_value_t *t, jl_tvar_t *v, int may_be_diagonal) JL_NOTSAFEPOINT
+{
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+        jl_tvar_t *w = ((jl_unionall_t*)t)->var;
+        if (jl_has_typevar(w->lb, v) || !grows_with(w->ub, v))
+            return 0;
+        jl_varbinding_t vb;
+        memset(&vb, 0, sizeof(vb));
+        vb.var = v;
+        if (may_be_diagonal && jl_has_typevar(w->ub, v)) {
+            check_diagonal(w->ub, &vb, PARAM_NONE);
+            if (cov_count(&vb) > 1)
+                return 0;
+        }
+    }
+    return !jl_has_typevar(t, v);
+}
+
+// Put `where var` around `t`, or its bound in its place if it only bounds others. Where `t` reads as
+// diagonal in `var` although no input demands it, the uses of `var` get variables of their own.
 static jl_value_t *bind_var(jl_value_t *t, jl_tvar_t *var, int may_be_diagonal, jl_stenv_t *e) JL_CANSAFEPOINT
 {
     jl_varbinding_t vb;
@@ -5841,13 +5879,25 @@ static jl_value_t *bind_var(jl_value_t *t, jl_tvar_t *var, int may_be_diagonal, 
     vb.var = var;
     JL_GC_PUSH2(&t, &vb.innervars);
     check_diagonal(t, &vb, PARAM_NONE);
-    if (!may_be_diagonal && cov_count(&vb) > 1 && !vb.occurs_inv) {
+    int diagonal = cov_count(&vb) > 1 && !vb.occurs_inv;
+    if (diagonal && !may_be_diagonal) {
         mark_new_uses(var->ub, e);
         t = insert_nondiagonal(t, &vb, 0);
         for (size_t i = 0; vb.innervars != NULL && i < jl_array_nrows(vb.innervars); i++)
             t = jl_type_unionall((jl_tvar_t*)jl_array_ptr_ref(vb.innervars, i), t);
+        diagonal = 0;
     }
-    t = jl_type_unionall(var, t);
+    if (!diagonal && only_bounds_outer_vars(t, var, may_be_diagonal)) {
+        for (jl_value_t *w = t; jl_is_unionall(w); w = ((jl_unionall_t*)w)->body) {
+            jl_value_t *ub = ((jl_unionall_t*)w)->var->ub;
+            if (ub != (jl_value_t*)var && jl_has_typevar(ub, var))
+                mark_new_uses(var->ub, e);
+        }
+        t = jl_substitute_var(t, var, var->ub);
+    }
+    else {
+        t = jl_type_unionall(var, t);
+    }
     JL_GC_POP();
     return t;
 }

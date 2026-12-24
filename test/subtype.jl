@@ -4374,3 +4374,19 @@ end
         @test typeintersect(X, Y) == typeintersect(Y, X) == Tuple{S,S} where {T<:Integer,S<:Union{Int,T}}
     end
 end
+
+@testset "no variables that only bound others" begin
+    let X = Tuple{Ref{Int},Any}, Y = Tuple{Any,S} where {T<:Real,S<:T}
+        @test typeintersect(X, Y) == Tuple{Ref{Int},S} where S<:Real
+        @test nvars(typeintersect(X, Y)) == nvars(typeintersect(Y, X)) == 1
+    end
+end
+
+@testset "a variable that only bounds others is not diagonal" begin
+    @testmember(Tuple{Tuple{T,T},Union{Ref{T},Int}} where T, Tuple{S,Int} where S, Tuple{Tuple{Int,String},Int})
+    @testmember(Tuple{Tuple{T,T},Union{Ref{T},S}} where {S,T<:S}, Tuple{S,Ref{T}} where {S,T<:Integer},
+                Tuple{Tuple{Int,String},Ref{Int}})
+    @testmember(Tuple{Tuple{Vararg{Union{String,T}}},Union{Ref{T},S}} where {S,T<:S},
+                Tuple{Union{Ref{T},S},Union{Ref{T},S}} where {S,T<:Integer},
+                Tuple{Tuple{Vararg{Union{Ref{Int},String}}},Ref{Int}})
+end
