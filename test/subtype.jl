@@ -3960,3 +3960,56 @@ end
     @test X !== Y
     @test UnionAll(a, UnionAll(b, Pair{a,b})) === UnionAll(b, UnionAll(a, Pair{b,a}))
 end
+
+@testset "redundant union member under a `where`" begin
+    X = Union{Vector{Int}, Vector{S}} where S
+    @test Base.RefValue{X} === Base.RefValue{Vector}
+    f(::Base.RefValue{X}) = 1
+    g(x::Base.RefValue{Vector}) = f(x)
+    @test g(Base.RefValue{Vector}([1])) == 1
+end
+
+@testset "a variable is not replaced by another one that bounds it" begin
+    X = Tuple{S, Tuple{R}} where {T<:Integer, S<:T, R<:T}
+    @test Tuple{Int, Tuple{UInt8}} <: X
+    @test Tuple{Tuple{Int, Tuple{UInt8}}} <: Tuple{X}
+end
+
+@testset "a type means the same as a parameter of a tuple" begin
+    for (X, w) in ((Tuple{T,Tuple{Union{Ref{T},S}},T} where {S,T}, Tuple{Int,Tuple{Int},String}),
+                   (Tuple{Ref{S}} where {A,S>:Tuple{A}}, Tuple{Ref{Tuple{Int}}}),
+                   (Tuple{Ref{S},Int} where {A<:Real,S>:Union{A,String}}, Tuple{Ref{Union{Int,String}},Int}))
+        @test w <: X
+        @test Tuple{w} <: Tuple{X}
+    end
+end
+
+@testset "a member of a union under a `where` keeps the meaning of its variables" begin
+    X = Union{Tuple{T,T,Ref{T}}, Tuple{T,T,Any}} where T
+    @test (1, "a", 1) isa X
+    @test (1, "a", 1) isa Union{X, String}
+    X = Union{Tuple{S,S}, Tuple{Ref{U},Real}} where {S, U<:Ref{S}}
+    @test (1, "a") isa X
+    @test (1, "a") isa Union{X, String}
+    X = Tuple{T,S,S} where {S, T>:Ref{S}}
+    @test (1, 1, "a") isa X
+    @test ((1, 1, "a"),) isa Tuple{X}
+end
+
+@testset "an unused member of a union does not make a variable diagonal" begin
+    X = Tuple{Union{Ref{S},T},S,S} where {T,S}
+    @test (1, 1, "a") isa X
+    @test ((1, 1, "a"),) isa Tuple{X}
+end
+
+@testset "a type means the same as a parameter if an inner union absorbs a use" begin
+    w = (1, "a", 1)
+    X = Tuple{T,T,Union{Ref{T},U}} where {S,T<:S,U}
+    @test w isa X
+    @test (w,) isa Tuple{X}
+    X = Tuple{Tuple{T,T,Union{Ref{T},S}} where T} where S
+    @test (w,) isa X
+    @test ((w,),) isa Tuple{X}
+    X = Tuple{T,T,Tuple{Union{Ref{T},S} where S},Tuple{Union{Ref{T},S} where S}} where T
+    @test ((1, "a", (1,), (1,)),) isa Tuple{X}
+end

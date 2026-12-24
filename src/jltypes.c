@@ -724,6 +724,55 @@ static int union_sort_cmp(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     }
 }
 
+typedef struct {
+    jl_tvar_t *var;
+    int invariant, covariant;
+} count_uses_ctx_t;
+
+static int count_uses_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    count_uses_ctx_t *ctx = (count_uses_ctx_t*)ctx_;
+    if (v == (jl_value_t*)ctx->var) {
+        if (pos & JL_WALK_INVARIANT)
+            ctx->invariant++;
+        else
+            ctx->covariant += pos & JL_WALK_VARARG ? 2 : 1;
+    }
+    if (jl_is_unionall(v) && ((jl_unionall_t*)v)->var == ctx->var)
+        return -1; // shadowed
+    return 0;
+}
+
+JL_TYPE_WALKER(count_uses_walk, count_uses_visit)
+
+// Whether a member of the union `u` uses `var` in an invariant position (2), or may be diagonal in it (1).
+static int member_uses(jl_value_t *u, jl_tvar_t *var) JL_NOTSAFEPOINT
+{
+    if (jl_is_uniontype(u))
+        return member_uses(((jl_uniontype_t*)u)->a, var) | member_uses(((jl_uniontype_t*)u)->b, var);
+    count_uses_ctx_t ctx = { var, 0, 0 };
+    count_uses_walk(u, 0, NULL, &ctx);
+    return ctx.invariant ? 2 : ctx.covariant > 1;
+}
+
+// The union inside the `UnionAll`s of `t`, if those mean the same around each of its members, or NULL.
+// No member or bound may be diagonal in a variable that another one uses in an invariant position.
+static jl_uniontype_t *union_of_unionalls(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    jl_value_t *u = jl_unwrap_unionall(t);
+    if (t == u || !jl_is_uniontype(u))
+        return NULL;
+    for (; jl_is_unionall(t); t = ((jl_unionall_t*)t)->body) {
+        jl_tvar_t *var = ((jl_unionall_t*)t)->var;
+        int uses = member_uses(u, var);
+        for (jl_value_t *b = ((jl_unionall_t*)t)->body; jl_is_unionall(b); b = ((jl_unionall_t*)b)->body)
+            uses |= member_uses(((jl_unionall_t*)b)->var->lb, var) | member_uses(((jl_unionall_t*)b)->var->ub, var);
+        if (uses == 3)
+            return NULL;
+    }
+    return (jl_uniontype_t*)u;
+}
+
 static int count_union_components(jl_value_t **types, size_t n, int widen)
 {
     size_t i, c = 0;
@@ -734,8 +783,8 @@ static int count_union_components(jl_value_t **types, size_t n, int widen)
             c += count_union_components(&u->a, 1, widen);
             e = u->b;
         }
-        if (widen && jl_is_unionall(e) && jl_is_uniontype(jl_unwrap_unionall(e))) {
-            jl_uniontype_t *u = (jl_uniontype_t*)jl_unwrap_unionall(e);
+        jl_uniontype_t *u = widen ? union_of_unionalls(e) : NULL;
+        if (u != NULL) {
             c += count_union_components(&u->a, 2, widen);
         }
         else {
@@ -755,9 +804,9 @@ static void flatten_type_union(jl_value_t **types, size_t n, jl_value_t **out, s
             flatten_type_union(&u->a, 1, out, idx, widen);
             e = u->b;
         }
-        if (widen && jl_is_unionall(e) && jl_is_uniontype(jl_unwrap_unionall(e))) {
+        jl_uniontype_t *u = widen ? union_of_unionalls(e) : NULL;
+        if (u != NULL) {
             // flatten this UnionAll into place by switching the union and unionall
-            jl_uniontype_t *u = (jl_uniontype_t*)jl_unwrap_unionall(e);
             size_t old_idx = *idx;
             flatten_type_union(&u->a, 2, out, idx, widen);
             for (; old_idx < *idx; old_idx++)
@@ -870,6 +919,8 @@ STATIC_INLINE void merge_vararg_unions(jl_value_t **temp, size_t nt) JL_CANSAFEP
     }
 }
 
+static jl_value_t *type_union_flattened(jl_value_t **ts, size_t n) JL_CANSAFEPOINT;
+
 JL_DLLEXPORT jl_value_t *jl_type_union(jl_value_t **ts, size_t n)
 {
     if (n == 0)
@@ -884,7 +935,13 @@ JL_DLLEXPORT jl_value_t *jl_type_union(jl_value_t **ts, size_t n)
     }
     if (n == 1)
         return ts[0];
+    return type_union_flattened(ts, n);
+}
 
+// The union of `ts`, spelled with every `UnionAll` around a `Union` distributed over its members.
+static jl_value_t *type_union_flattened(jl_value_t **ts, size_t n) JL_CANSAFEPOINT
+{
+    size_t i;
     size_t nt = count_union_components(ts, n, 1);
     jl_value_t **temp;
     JL_GC_PUSHARGS(temp, nt+1);
@@ -2899,7 +2956,7 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
     may_substitute_ub_ctx_t *ctx = (may_substitute_ub_ctx_t*)ctx_;
     if (v == (jl_value_t*)ctx->var) {
         // treat as invariant inside vararg, for the sake of this algorithm
-        if ((pos & JL_WALK_INVARIANT) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->var->ub)))
+        if ((pos & (JL_WALK_INVARIANT | JL_WALK_LB)) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->var->ub)))
             return 1;
         ctx->cov_count++;
         return !(ctx->cov_count <= 1 || jl_is_concrete_type(ctx->var->ub));
@@ -2911,26 +2968,157 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
 
 // Check whether `var` may be replaced with its upper bound `ub` in `v where var<:ub`
 // Conditions:
-//  * `var` does not appear in invariant position
+//  * `var` does not appear in invariant position or in a lower bound
 //  * `var` appears at most once (in covariant position) and not in a `Vararg`
 //    unless the upper bound is concrete (diagonal rule)
+//  * the lower bound is below the upper one, whatever the variables in them are
 JL_TYPE_WALKER(may_not_substitute_ub_walk, may_substitute_ub_visit)
 
 static int may_substitute_ub(jl_value_t *v, jl_tvar_t *var) JL_NOTSAFEPOINT
 {
     may_substitute_ub_ctx_t ctx = { var, 0 };
-    return !may_not_substitute_ub_walk(v, 0, NULL, &ctx);
+    int consistent = var->lb == jl_bottom_type || var->ub == (jl_value_t*)jl_any_type || (!jl_has_free_typevars(var->lb) && !jl_has_free_typevars(var->ub));
+    return consistent && !may_not_substitute_ub_walk(v, 0, NULL, &ctx);
 }
 
-static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_CANSAFEPOINT
+// The `where`s around a part of a type, innermost first, with the uses of their variables in all of their bodies.
+typedef struct _jl_binder_t {
+    count_uses_ctx_t uses;
+    struct _jl_binder_t *prev;
+} jl_binder_t;
+
+static jl_binder_t *find_binder(jl_binder_t *b, jl_tvar_t *var) JL_NOTSAFEPOINT
 {
+    while (b != NULL && b->uses.var != var)
+        b = b->prev;
+    return b;
+}
+
+static count_uses_ctx_t count_uses(jl_value_t *t, jl_tvar_t *var) JL_NOTSAFEPOINT
+{
+    count_uses_ctx_t uses = { var, 0, 0 };
+    count_uses_walk(t, 0, NULL, &uses);
+    return uses;
+}
+
+static int may_be_diagonal(count_uses_ctx_t uses) JL_NOTSAFEPOINT
+{
+    return uses.invariant == 0 && uses.covariant > 1;
+}
+
+typedef struct {
+    jl_value_t *simpler;
+    jl_binder_t *outer;
+} lost_use_ctx_t;
+
+// stops at a variable that is bound elsewhere
+static int elsewhere_bound_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *outer) JL_NOTSAFEPOINT
+{
+    return jl_is_typevar(v) && !typeenv_has(binders, (jl_tvar_t*)v) && find_binder((jl_binder_t*)outer, (jl_tvar_t*)v) == NULL;
+}
+
+JL_TYPE_WALKER(elsewhere_bound_walk, elsewhere_bound_visit)
+
+// stops at an invariant use of a variable that is bound elsewhere if `simpler` has none
+static int lost_free_use_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    lost_use_ctx_t *ctx = (lost_use_ctx_t*)ctx_;
+    return jl_is_typevar(v) && (pos & JL_WALK_INVARIANT) && !typeenv_has(binders, (jl_tvar_t*)v) &&
+        find_binder(ctx->outer, (jl_tvar_t*)v) == NULL && count_uses(ctx->simpler, (jl_tvar_t*)v).invariant == 0;
+}
+
+JL_TYPE_WALKER(lost_free_use_walk, lost_free_use_visit)
+
+typedef struct {
+    jl_tvar_t *var;
+    int skip;
+    jl_unionall_t *found;
+} inner_unionall_ctx_t;
+
+// stops after `skip` others at a `where` whose body uses `var`, and its own variable in both ways
+static int inner_unionall_visit(jl_value_t *v, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
+{
+    inner_unionall_ctx_t *ctx = (inner_unionall_ctx_t*)ctx_;
+    if (!jl_is_unionall(v))
+        return 0;
+    jl_unionall_t *u = (jl_unionall_t*)v;
+    if (u->var == ctx->var)
+        return -1; // shadowed
+    count_uses_ctx_t uses = count_uses(u->body, u->var);
+    if (uses.invariant == 0 || uses.covariant == 0 || !jl_has_typevar(u->body, ctx->var) || ctx->skip-- > 0)
+        return 0;
+    ctx->found = u;
+    return 1;
+}
+
+JL_TYPE_WALKER(inner_unionall_walk, inner_unionall_visit)
+
+// The body of `u` with the upper bound in place of the variable, or NULL if that may mean something else:
+// another variable could be diagonal then, as the bound uses it or absorbs its last invariant use in a union.
+static jl_value_t *replace_with_bound(jl_unionall_t *u, jl_binder_t *outer, jl_typestack_t *stack) JL_CANSAFEPOINT
+{
+    if (u->var->lb != u->var->ub && !may_substitute_ub(u->body, u->var))
+        return NULL;
+    if (elsewhere_bound_walk(u->var->ub, 0, NULL, outer))
+        return NULL;
+    jl_typeenv_t env = { u->var, u->var->ub, NULL };
+    jl_value_t *t = NULL, *part = NULL;
+    JL_GC_PUSH2(&t, &part);
+    JL_TRY {
+        t = inst_type_w_(u->body, &env, stack, 1, 0);
+        inner_unionall_ctx_t inner = { u->var, 0, NULL };
+        for (int i = 0; t != NULL && inner_unionall_walk(u->body, 0, NULL, &inner); inner.skip = ++i) {
+            part = inst_type_w_(inner.found->body, &env, stack, 1, 0);
+            if (may_be_diagonal(count_uses(part, inner.found->var)))
+                t = NULL;
+        }
+    }
+    JL_CATCH {
+        // just skip normalization
+        // (may happen for bounds inconsistent with the wrapper's bounds)
+        t = NULL;
+    }
+    lost_use_ctx_t lost = { t, outer };
+    if (t != NULL && lost_free_use_walk((jl_value_t*)u, 0, NULL, &lost))
+        t = NULL;
+    for (int commit = 0; commit < 2 && t != NULL; commit++) {
+        for (jl_binder_t *b = outer; b != NULL && t != NULL; b = b->prev) {
+            if (find_binder(outer, b->uses.var) != b)
+                continue; // shadowed
+            count_uses_ctx_t uses = b->uses, before = count_uses((jl_value_t*)u, b->uses.var), after = count_uses(t, b->uses.var);
+            uses.invariant += after.invariant - before.invariant;
+            uses.covariant += after.covariant - before.covariant;
+            if (commit)
+                b->uses = uses;
+            else if ((b->uses.invariant > 0 || jl_has_typevar(u->var->ub, b->uses.var)) && may_be_diagonal(uses))
+                t = NULL;
+        }
+    }
+    JL_GC_POP();
+    return t;
+}
+
+// Simplify the `UnionAll`s in `t`. What an open type means depends on the type around it,
+// so the parts of a datatype are simplified when the outermost `where` around it is (`closed`).
+static jl_value_t *normalize_unionalls_(jl_value_t *t, jl_binder_t *outer, int closed, jl_typestack_t *stack) JL_CANSAFEPOINT
+{
+    if (jl_is_unionall(t) && jl_is_uniontype(jl_unwrap_unionall(t)) && !jl_has_free_typevars(t)) {
+        // drop the members of the union that others contain
+        jl_value_t *flat = type_union_flattened(&t, 1);
+        if (count_union_components(&flat, 1, 1) < count_union_components(&t, 1, 1)) {
+            JL_GC_PUSH1(&flat);
+            flat = normalize_unionalls_(flat, outer, closed, stack);
+            JL_GC_POP();
+            return flat;
+        }
+    }
     if (jl_is_uniontype(t)) {
         jl_uniontype_t *u = (jl_uniontype_t*)t;
         jl_value_t *a = NULL;
         jl_value_t *b = NULL;
         JL_GC_PUSH2(&a, &b);
-        a = normalize_unionalls(u->a, stack);
-        b = normalize_unionalls(u->b, stack);
+        a = normalize_unionalls_(u->a, outer, closed, stack);
+        b = normalize_unionalls_(u->b, outer, closed, stack);
         if (a != u->a || b != u->b) {
             t = jl_new_struct(jl_uniontype_type, a, b);
         }
@@ -2938,7 +3126,7 @@ static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_
     }
     else if (jl_is_typeeq(t)) {
         jl_typeeq_t *te = (jl_typeeq_t*)t;
-        jl_value_t *T = normalize_unionalls(te->T, stack);
+        jl_value_t *T = normalize_unionalls_(te->T, outer, closed, stack);
         JL_GC_PUSH1(&T);
         if (T != te->T && jl_typeof(T) == jl_typeof(te->T))
             t = (jl_value_t*)jl_wrap_Type(T);
@@ -2949,29 +3137,60 @@ static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_
         // (`==`-equal but non-egal) rep would change which object the kind
         // claims its instance is
     }
-    else if (jl_is_unionall(t)) {
-        jl_unionall_t *u = (jl_unionall_t*)t;
-        jl_value_t *body = normalize_unionalls(u->body, stack);
-        JL_GC_PUSH2(&body, &t);
-        if (body != u->body) {
-            t = jl_new_unionall(u->var, body);
-            u = (jl_unionall_t*)t;
+    else if (jl_is_vararg(t)) {
+        jl_vararg_t *vm = (jl_vararg_t*)t;
+        if (closed && vm->T) {
+            jl_value_t *T = normalize_unionalls_(vm->T, outer, closed, stack);
+            JL_GC_PUSH1(&T);
+            if (T != vm->T)
+                t = (jl_value_t*)jl_wrap_vararg(T, vm->N, 0, 0);
+            JL_GC_POP();
         }
-
-        if (u->var->lb == u->var->ub || may_substitute_ub(body, u->var)) {
-            body = (jl_value_t*)u;
-            JL_TRY {
-                jl_typeenv_t env = { u->var, u->var->ub, NULL };
-                t = inst_type_w_(u->body, &env, stack, 1, 0);
+    }
+    else if (jl_is_datatype(t)) {
+        jl_svec_t *p = ((jl_datatype_t*)t)->parameters;
+        size_t i, n = closed && jl_has_free_typevars(t) ? jl_svec_len(p) : 0;
+        jl_svec_t *newp = NULL;
+        jl_value_t *pi = NULL;
+        JL_GC_PUSH2(&newp, &pi);
+        for (i = 0; i < n; i++) {
+            pi = normalize_unionalls_(jl_svecref(p, i), outer, closed, stack);
+            if (pi != jl_svecref(p, i)) {
+                if (newp == NULL)
+                    newp = jl_svec_copy(p);
+                jl_svecset(newp, i, pi);
             }
-            JL_CATCH {
-                // just skip normalization
-                // (may happen for bounds inconsistent with the wrapper's bounds)
+        }
+        if (newp != NULL)
+            t = inst_datatype_inner((jl_datatype_t*)t, newp, jl_svec_data(newp), n, stack, NULL, 0, 0);
+        JL_GC_POP();
+    }
+    else if (jl_is_unionall(t)) {
+        if (outer == NULL)
+            closed = !jl_has_free_typevars(t);
+        jl_value_t *body = NULL;
+        JL_GC_PUSH2(&t, &body);
+        while (1) {
+            jl_unionall_t *u = (jl_unionall_t*)t;
+            body = replace_with_bound(u, outer, stack);
+            if (body != NULL) {
+                t = normalize_unionalls_(body, outer, closed, stack);
+                break;
             }
+            jl_binder_t binder = { count_uses(u->body, u->var), outer };
+            body = normalize_unionalls_(u->body, &binder, closed, stack);
+            if (body == u->body)
+                break;
+            t = jl_new_unionall(u->var, body);
         }
         JL_GC_POP();
     }
     return t;
+}
+
+static jl_value_t *normalize_unionalls(jl_value_t *t, jl_typestack_t *stack) JL_CANSAFEPOINT
+{
+    return normalize_unionalls_(t, NULL, 0, stack);
 }
 
 // used to expand an NTuple to a flat representation
