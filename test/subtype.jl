@@ -4013,3 +4013,11 @@ end
     X = Tuple{T,T,Tuple{Union{Ref{T},S} where S},Tuple{Union{Ref{T},S} where S}} where T
     @test ((1, "a", (1,), (1,)),) isa Tuple{X}
 end
+
+@testset "a nested comparison keeps the untried unions of the outer one" begin
+    A = Ref{Tuple{Ref{Int},Val{T}}} where Ref{Int}<:T<:Ref{Int}
+    B = Ref{Tuple{Union{Ref{Int},String},Val{T}}} where Ref{Int}<:T<:Ref{Int}
+    @test !(A <: (Ref{Tuple{Union{Ref{U},String},Val{Ref{U}}}} where U))
+    @test !(A <: (Ref{Tuple{Union{String,Ref{U}},Val{Ref{U}}}} where U))
+    @test B <: (Ref{Tuple{Union{Ref{U},String},Val{Ref{U}}}} where U)
+end
