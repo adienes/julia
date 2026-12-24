@@ -2149,7 +2149,7 @@ let
     I = typeintersect(A, B)
     @test I != Union{}
     @test_broken I <: A
-    @test_broken I <: B
+    @test I <: B
 end
 
 # issue #36804
@@ -4289,4 +4289,78 @@ end
         @test w <: typeintersect(X, Y)
         @test w <: typeintersect(Y, X)
     end
+end
+
+@testset "a variable bound inside an invariant parameter, with bounds that depend on an outer variable" begin
+    W = TypeVar(:W)
+    U = TypeVar(:U, Union{}, W)
+    V = TypeVar(:V, Tuple{W}, UnionAll(U, Tuple{U}))
+    @testmember(UnionAll(W, Tuple{Ref{UnionAll(V, Ref{V})}, Ref{Tuple{W}}}),
+                Tuple{Ref{Ref{K}}, Ref{K}} where K<:Union{Tuple{Int},Tuple{String}},
+                Tuple{Ref{Ref{Tuple{Int}}}, Ref{Tuple{Int}}})
+end
+
+@testset "a parameter that equals a term has that term as its value" begin
+    @testmember(Tuple{Ref{Tuple{W,Tuple{S},S} where S}, Ref{W}} where W,
+                Tuple{Ref{K}, Ref{Int}} where K<:(Tuple{Int,T,U} where {T,U}),
+                Tuple{Ref{Tuple{Int,Tuple{S},S} where S}, Ref{Int}})
+    @testmember(Tuple{Ref{Ref{V}} where V<:Tuple{Union{Integer,String},Set}, Ref{Tuple{Union{String,T},Set}}} where T,
+                Tuple{Ref{S}, S} where S,
+                Tuple{Ref{Ref{Tuple{String,Set}}}, Ref{Tuple{String,Set}}})
+    let X = Tuple{T,Ref{T}} where T, Y = Tuple{T,Ref{Tuple{T}}} where T
+        @test typeintersect(X, Y) == typeintersect(Y, X) == Tuple{Tuple{T},Ref{Tuple{T}}} where T
+    end
+end
+
+nvars(t) = t isa UnionAll ? 1 + nvars(t.body) : 0
+
+@testset "repeated parameters do not add variables (#65046)" begin
+    for k in (2, 4, 6)
+        A = Tuple{ntuple(_ -> Ref{Union{T,Vector{T}}} where T<:Real, k)...}
+        B = NTuple{k,Ref{V}} where V
+        @test nvars(typeintersect(A, B)) == 1
+        @test nvars(typeintersect(B, A)) == 1
+    end
+end
+
+@testset "the number of variables does not grow with the number of equal terms" begin
+    function vars(k)
+        X = Tuple{fill(Pair{Int, Dict{Int, Union{S, Vector{T}}}} where {T, S<:T}, k)...}
+        n = 0
+        for U in (typeintersect(X, NTuple{k, Pair{K, V}} where {K, V}), typeintersect(NTuple{k, Pair{K, V}} where {K, V}, X))
+            while U isa UnionAll
+                n += 1
+                U = U.body
+            end
+        end
+        return n
+    end
+    @test vars(2) == vars(3) == vars(4)
+end
+
+@testset "elements of equal tuples keep their variables" begin
+    A = Tuple{Ref{Tuple{Union{Int, T}}}, Ref{R}} where {T, R}
+    B = Tuple{Ref{Tuple{Union{Int, S}}}, E} where {E, S<:AbstractVector{E}}
+    @testmember(A, B, Tuple{Ref{Tuple{Union{Int, Vector{Ref{Int}}}}}, Ref{Int}})
+    A = Tuple{Ref{NTuple{M, Union{Int, T}}}} where {T, M}
+    B = Tuple{Ref{NTuple{N, Union{Int, S}}}, Vararg{E}} where {E, S<:AbstractVector{E}, N}
+    @testmember(A, B, Tuple{Ref{Tuple{Union{Int, Vector{Int}}}}})
+end
+
+@testset "a bound met in one direction says nothing about the other" begin
+    @testmember(Tuple{Ref{Tuple{T}},S} where {S,T<:S}, Tuple{Ref{T},Ref{Int}} where {T<:Tuple{Integer}},
+                Tuple{Ref{Tuple{Int}},Ref{Int}})
+    @testmember(Tuple{Ref{NTuple{N,T}},S} where {S,T<:S,N}, Tuple{Ref{T},Ref{Int}} where {S<:Integer,T<:Tuple{S}},
+                Tuple{Ref{Tuple{Int}},Ref{Int}})
+    @testmember(Tuple{Ref{S},Ref{S},Ref{Ref{Tuple{Vararg{T}}}}} where {S<:Integer,T},
+                Tuple{Ref{Int},Ref,T} where {S,T<:Union{Int,S}},
+                Tuple{Ref{Int},Ref{Int},Ref{Ref{Tuple{Vararg{Ref}}}}})
+    @testmember(Tuple{Ref{S},Ref{S},Ref{Tuple{Vararg{E}}}} where {S,E<:S}, Tuple{Ref{V},Ref{V},U} where {V<:Integer,U},
+                Tuple{Ref{Int},Ref{Int},Ref{Tuple{Vararg{Int}}}})
+end
+
+@testset "`Type{T}` below a kind" begin
+    m = Tuple{Base.RefValue{Type{Vector}}}
+    @testmember(Tuple{Ref{S}} where S<:UnionAll, Tuple{Ref{Type{T}}} where T, m)
+    @testmember(Tuple{Ref{S}} where S<:Union{UnionAll,Int}, Tuple{Ref{Type{T}}} where T, m)
 end
