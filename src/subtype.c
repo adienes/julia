@@ -147,6 +147,7 @@ typedef struct jl_varbinding_t {
     // moved outside ours.
     jl_array_t *innervars;
     jl_array_t *lengths;    // only of the outermost variable: names of lengths (see `named_length`)
+    int aside;              // # of nested bound checks that the UnionAll was opened in
     jl_unionall_t *ua;      // the UnionAll that binds this variable
     struct jl_varbinding_t *prev;
 } jl_varbinding_t;
@@ -220,6 +221,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // Each intersect_all starts a new scope.
     int vararg_elements;
     int state_more;           // deepest untried union choice whose arm changed `vars`
+    int aside;                // # of nested bound checks (`intersect_aside`) at the current position
     jl_array_t *marks;        // pairs of a variable and `jl_false` if the result uses it where no input uses it
 } jl_stenv_t;
 
@@ -3950,6 +3952,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->inputs[0] = e->inputs[1] = NULL;
     e->intersecting = NULL;
     e->vararg_elements = 0;
+    e->aside = 0;
     e->state_more = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
@@ -4737,7 +4740,9 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
     jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
     int savedepth = e->invdepth;
     e->invdepth = depth;
+    e->aside++;
     jl_value_t *res = intersect_all(x, y, e, 0);
+    e->aside--;
     e->invdepth = savedepth;
     pop_unionstate(&e->Runions, &oldRunions);
     if (bbprev) e->vars->prev = bbprev;
@@ -5831,6 +5836,11 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
 
     e->vars = vb->prev;
 
+    // whether some variable equals a term with this var
+    int fixed = 0;
+    for (jl_ivarbinding_t *btemp = allvars; !fixed && !varval && btemp != NULL; btemp = btemp->next)
+        fixed = jl_has_typevar(*btemp->lb, vb->var) && obviously_egal(*btemp->lb, *btemp->ub);
+
     // remove/replace/rewrap free occurrences of this var in the environment
     int wrapped = 0;
     jl_ivarbinding_t *pwrap = NULL;
@@ -5893,7 +5903,14 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
                 innerflag |= 2;
             }
         }
-        if (innerflag) {
+        if (innerflag == 2 && !fixed && btemp->root->var == ivar && bdepth0 == vb->depth0 &&
+            btemp->root->aside < vb->aside) {
+            // each member of a union below this bound may use another value of our var
+            if (newvar != vb->var)
+                iub = jl_substitute_var(iub, vb->var, (jl_value_t*)newvar);
+            set_ivar_slot(btemp, btemp->ub, bind_var(iub, newvar, may_be_diagonal, e));
+        }
+        else if (innerflag) {
             memset(checked, 0, vcount);
             if (btemp->root == vb || bdepth0 != vb->depth0 ||
                 has_typevar_via_flatten_env(vb->lb, ivar, allvars, checked) ||
@@ -6247,6 +6264,7 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
     vb.existential = R;
     vb.body_occurs_inv = body_occurs_inv;
     vb.depth0 = e->invdepth;
+    vb.aside = e->aside;
     vb.prev = e->vars;
     jl_array_t *marks = NULL;
     JL_GC_PUSH7(&res, &vb.lb, &vb.ub, &vb.innervars, &vb.lengths, &vb.ua, &marks);

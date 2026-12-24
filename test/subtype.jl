@@ -4232,3 +4232,14 @@ end
     Y = Tuple{Tuple{NTuple{N,Int},NTuple{M,Int}},Ref{S} where S>:Tuple{Ref{Val{N}},Ref{Val{M}}}} where {N,M}
     @test !(X <: Y)
 end
+
+@testset "each member of a union has its own values for the variables of a bound" begin
+    let X = Tuple{Ref{Tuple{B}}} where B, Y = Tuple{Ref{K}} where K<:(Tuple{Ref{S}} where S)
+        @testmember(X, Y, Tuple{Ref{Tuple{Union{Ref{Int}, Ref{String}}}}})
+    end
+    let X = Tuple{Ref{Tuple{Union{Val{1}, Val{2}}, B}}} where B,
+        Y = Tuple{Ref{K}} where K<:(Union{Tuple{Val{1}, Ref{S}}, Tuple{Val{2}, Ref{S}}} where S)
+        @testmember(X, Y, Tuple{Ref{Tuple{Union{Val{1}, Val{2}}, Union{Ref{Int}, Ref{String}}}}})
+        @testmember(X, Y, Tuple{Ref{Tuple{Union{Val{1}, Val{2}}, Union{Ref{Int}, Ref{String}, Ref{Symbol}}}}})
+    end
+end
