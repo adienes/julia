@@ -7672,37 +7672,8 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
     }
     if (y == (jl_value_t*)jl_any_type) return x;
     if (x == (jl_value_t*)jl_any_type) return y;
-    if (jl_is_unionall(x)) {
-        if (jl_is_unionall(y)) {
-            jl_value_t *a=NULL, *b=jl_bottom_type, *res=NULL;
-            JL_GC_PUSH2(&a, &b);
-            jl_savedenv_t se;
-            save_env(e, &se, 0);
-            a = intersect_unionall(y, (jl_unionall_t*)x, e, 0, param);
-            if (jl_is_unionall(a)) {
-                jl_unionall_t *ua = (jl_unionall_t*)a;
-                if (jl_is_unionall(ua->body)) {
-                    jl_unionall_t *ub = (jl_unionall_t*)ua->body;
-                    if (jl_has_typevar(ub->var->ub, ua->var) ||
-                        jl_has_typevar(ub->var->lb, ua->var)) {
-                        restore_env(e, &se, 0); // restore counts
-                        b = intersect_unionall(x, (jl_unionall_t*)y, e, 1, param);
-                    }
-                }
-            }
-            free_env(&se);
-            if (!jl_has_free_typevars(a) && !jl_has_free_typevars(b)) {
-                if (jl_subtype(a, b))
-                    res = b;
-                else if (jl_subtype(b, a))
-                    res = a;
-            }
-            if (!res) res = simple_join(a, b);
-            JL_GC_POP();
-            return res;
-        }
+    if (jl_is_unionall(x))
         return intersect_unionall(y, (jl_unionall_t*)x, e, 0, param);
-    }
     if (jl_is_unionall(y))
         return intersect_unionall(x, (jl_unionall_t*)y, e, 1, param);
     if (jl_is_typeegal(x) || jl_is_typeegal(y)) {

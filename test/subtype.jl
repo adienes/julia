@@ -4364,3 +4364,13 @@ end
     @testmember(Tuple{Ref{S}} where S<:UnionAll, Tuple{Ref{Type{T}}} where T, m)
     @testmember(Tuple{Ref{S}} where S<:Union{UnionAll,Int}, Tuple{Ref{Type{T}}} where T, m)
 end
+
+@testset "the order of two `where` types does not matter" begin
+    let X = Tuple{Ref{S},Ref{Int}} where {T,S<:Union{Int,T}}, Y = Tuple{T,Union{Ref{T},Vector{S}}} where {T,S<:Real}
+        @test typeintersect(X, Y) === Union{}
+        @test typeintersect(Y, X) === Union{}
+    end
+    let X = Tuple{S,S} where S<:Real, Y = Tuple{S,Union{Ref{T},S}} where {T<:Integer,S<:Union{Int,T}}
+        @test typeintersect(X, Y) == typeintersect(Y, X) == Tuple{S,S} where {T<:Integer,S<:Union{Int,T}}
+    end
+end
