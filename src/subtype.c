@@ -214,7 +214,8 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // UnionAll var can only alias one already in `vars`;
                               // -1 until computed from `inputs` (see `may_capture_free_var`)
     jl_value_t *inputs[2];    // the top-level inputs (rooted by the caller)
-    jl_typeenv_t *intersecting; // (var, type) pairs whose bound intersection is in progress
+    struct JL_GC_TRACKED_TYPE jl_bound_step_t *bound_steps; // unfinished steps, innermost first
+    int gave_up;              // true iff the intersection led back to itself: its result is `y`, whatever is computed after this
     // Used to represent the length difference between 2 vararg.
     // intersect(X, Y) ==> X = Y + Loffset
     int Loffset;
@@ -1088,9 +1089,185 @@ static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
 static int push_consistency_scope(jl_stenv_t *e, int8_t *saved) JL_NOTSAFEPOINT;
 static void pop_consistency_scope(jl_stenv_t *e, const int8_t *saved, int nsaved) JL_NOTSAFEPOINT;
 
-// subtype for variable bounds consistency check. needs its own forall/exists environment.
-static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+// a step from a variable to its bound, the only kind that can lead a comparison or an intersection back to itself
+typedef enum {
+    BOUND_STEP_LEFT,         // `x <: y` uses a bound of the variable `x`
+    BOUND_STEP_RIGHT,        // `x <: y` uses a bound of the variable `y`
+    BOUND_STEP_INTERSECT,    // the intersection of `x` and `y` uses a bound of the variable `x`
+    BOUND_STEP_INTERSECT_UB, // the same, but the result can be too large
+} jl_bound_step_kind_t;
+
+typedef struct JL_GC_TRACKED_TYPE jl_bound_step_t {
+    jl_value_t *x;
+    jl_value_t *y;
+    jl_bound_step_kind_t kind;
+    struct jl_bound_step_t *prev;
+    jl_varbinding_t *vars;
+    jl_savedenv_t *env; // the bounds of `vars` when the step began
+} jl_bound_step_t;
+
+// the binding of `v`, with its bounds from when `step` began, or from now if `step` is NULL
+static jl_varbinding_t *step_binding(jl_bound_step_t *step, jl_value_t *v, jl_value_t **lb, jl_value_t **ub, jl_stenv_t *e) JL_NOTSAFEPOINT
 {
+    int nroots = 0;
+    jl_value_t **roots = step ? saved_env_roots(step->env, &nroots) : NULL;
+    int i = 0;
+    for (jl_varbinding_t *vb = step ? step->vars : e->vars; vb != NULL; vb = vb->prev, i += 3) {
+        if (vb->var == (jl_tvar_t*)v) {
+            *lb = step ? roots[i] : vb->lb;
+            *ub = step ? roots[i + 1] : vb->ub;
+            return vb;
+        }
+    }
+    return NULL;
+}
+
+// the variable that `v` is equal to, or `v` itself; equal variables never form a cycle
+static jl_value_t *step_var(jl_bound_step_t *step, jl_value_t *v, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    jl_value_t *lb = NULL, *ub = NULL;
+    while (jl_is_typevar(v) && step_binding(step, v, &lb, &ub, e) != NULL && lb == ub && jl_is_typevar(lb))
+        v = lb;
+    return v;
+}
+
+// whether `a` when `step` began is `b` now, where a variable is itself, or is `renamed` to one with the same bounds
+static int same_except_renamed(jl_value_t *a, jl_value_t *b, jl_bound_step_t *step, arraylist_t *renamed, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (a == b && !jl_has_free_typevars(a))
+        return 1;
+    a = step_var(step, a, e);
+    b = step_var(NULL, b, e);
+    for (size_t i = renamed->len; i > 0; i -= 2) {
+        jl_value_t *ra = (jl_value_t*)renamed->items[i - 2], *rb = (jl_value_t*)renamed->items[i - 1];
+        if (ra == a && rb == b)
+            return 1;
+        if ((ra == a || rb == b) && jl_is_typevar(ra) && jl_is_typevar(rb))
+            return 0;
+    }
+    if (jl_is_typevar(a) || jl_is_typevar(b)) {
+        arraylist_push(renamed, a);
+        arraylist_push(renamed, b);
+        if (a == b)
+            return 1;
+        jl_value_t *alb = NULL, *aub = NULL, *blb = NULL, *bub = NULL;
+        jl_varbinding_t *va = step_binding(step, a, &alb, &aub, e), *vb = step_binding(NULL, b, &blb, &bub, e);
+        return va != NULL && vb != NULL && va->existential == vb->existential &&
+            same_except_renamed(alb, blb, step, renamed, e) && same_except_renamed(aub, bub, step, renamed, e);
+    }
+    if (jl_typeof(a) != jl_typeof(b))
+        return 0;
+    if (jl_is_uniontype(a) || jl_is_intersecttype(a))
+        return same_except_renamed(((jl_uniontype_t*)a)->a, ((jl_uniontype_t*)b)->a, step, renamed, e) &&
+            same_except_renamed(((jl_uniontype_t*)a)->b, ((jl_uniontype_t*)b)->b, step, renamed, e);
+    if (jl_is_unionall(a)) {
+        jl_tvar_t *va = ((jl_unionall_t*)a)->var, *vb = ((jl_unionall_t*)b)->var;
+        if (!same_except_renamed(va->lb, vb->lb, step, renamed, e) || !same_except_renamed(va->ub, vb->ub, step, renamed, e))
+            return 0;
+        size_t i = renamed->len;
+        arraylist_push(renamed, va);
+        arraylist_push(renamed, vb);
+        int same = same_except_renamed(((jl_unionall_t*)a)->body, ((jl_unionall_t*)b)->body, step, renamed, e);
+        renamed->items[i] = renamed->items[i + 1] = NULL;
+        return same;
+    }
+    if (jl_is_vararg(a)) {
+        jl_value_t *aN = jl_unwrap_vararg_num(a), *bN = jl_unwrap_vararg_num(b);
+        return same_except_renamed(jl_unwrap_vararg(a), jl_unwrap_vararg(b), step, renamed, e) &&
+            (aN && bN ? same_except_renamed(aN, bN, step, renamed, e) : aN == bN);
+    }
+    if (jl_is_some_Type(a))
+        return same_except_renamed(jl_some_Type_T(a), jl_some_Type_T(b), step, renamed, e);
+    if (!jl_is_datatype(a) || !jl_has_free_typevars(a) ||
+        ((jl_datatype_t*)a)->name != ((jl_datatype_t*)b)->name || jl_nparams(a) != jl_nparams(b))
+        return obviously_egal(a, b);
+    for (size_t i = 0; i < jl_nparams(a); i++) {
+        if (!same_except_renamed(jl_tparam(a, i), jl_tparam(b, i), step, renamed, e))
+            return 0;
+    }
+    return 1;
+}
+
+static int has_no_params(jl_value_t *x) JL_NOTSAFEPOINT
+{
+    return jl_is_datatype(x) && jl_nparams(x) == 0;
+}
+
+// begin `step`, which leads to `x` and `y`, and save the bounds in `env`, or return the unfinished step that it repeats
+static jl_bound_step_t *begin_bound_step(jl_bound_step_t *step, jl_value_t *x, jl_value_t *y, jl_savedenv_t *env, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    step->prev = e->bound_steps;
+    if (e->gave_up)
+        return step;
+    // these can't lead to `step` again
+    if ((has_no_params(x) || has_no_params(y)) && !jl_has_free_typevars(x) && !jl_has_free_typevars(y))
+        return NULL;
+    jl_value_t *v = step->kind == BOUND_STEP_RIGHT ? step->y : step->x, *lb = NULL, *ub = NULL;
+    jl_varbinding_t *vb = step_binding(NULL, v, &lb, &ub, e);
+    // the bounds of a ∀ variable only lead to other ∀ variables outside of an intersection
+    if (!e->intersection && (vb == NULL || !vb->existential))
+        return NULL;
+    for (jl_bound_step_t *s = step->prev; s != NULL; s = s->prev) {
+        if (s->kind != step->kind)
+            continue;
+        arraylist_t renamed;
+        arraylist_new(&renamed, 0);
+        int same = same_except_renamed(s->x, step->x, s, &renamed, e) && same_except_renamed(s->y, step->y, s, &renamed, e);
+        arraylist_free(&renamed);
+        if (same)
+            return s;
+    }
+    // a variable that is equal to another one has no bounds of its own
+    if (step_var(NULL, v, e) == v) {
+        save_env(e, env, 1);
+        step->env = env;
+        step->vars = e->vars;
+        e->bound_steps = step;
+    }
+    return NULL;
+}
+
+static void end_bound_step(jl_bound_step_t *step, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (e->bound_steps == step) {
+        e->bound_steps = step->prev;
+        free_env(step->env);
+    }
+    assert(e->bound_steps == step->prev);
+}
+
+// the answer to a comparison that repeats `first`: true if it only went from variable to variable, else false
+static int subtype_repeated(jl_bound_step_t *step, jl_bound_step_t *first, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (e->intersection) {
+        e->gave_up = 1;
+        return 1;
+    }
+    for (jl_bound_step_t *s = step; s != first; s = s->prev) {
+        if (!(s->x == s->prev->x && jl_is_typevar(s->y) && jl_is_typevar(s->prev->y)) &&
+            !(s->y == s->prev->y && jl_is_typevar(s->x) && jl_is_typevar(s->prev->x)))
+            return 0;
+    }
+    return 1;
+}
+
+// `local_forall_exists_subtype` for a bound that `step` leads to
+static int local_subtype_bound(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param, int limit_slow, jl_bound_step_t *step) JL_CANSAFEPOINT
+{
+    jl_savedenv_t env;
+    jl_bound_step_t *first = begin_bound_step(step, x, y, &env, e);
+    if (first != NULL)
+        return subtype_repeated(step, first, e);
+    int sub = local_forall_exists_subtype(x, y, e, param, limit_slow);
+    end_bound_step(step, e);
+    return sub;
+}
+
+// check `a <: vb` (if R) or `vb <: a` against the bounds of the variable
+static int subtype_ccheck(jl_varbinding_t *vb, jl_value_t *a, jl_stenv_t *e, int R) JL_CANSAFEPOINT
+{
+    jl_value_t *x = R ? a : vb->lb;
+    jl_value_t *y = R ? vb->ub : a;
     if (jl_is_long(x) && jl_is_long(y))
         return jl_unbox_long(x) == jl_unbox_long(y) + e->Loffset;
     if (x == y)
@@ -1132,7 +1309,8 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     else {
         e->value_descent = 1;
     }
-    int sub = local_forall_exists_subtype(x, y, e, PARAM_COVARIANT, 1);
+    jl_bound_step_t step = { R ? a : (jl_value_t*)vb->var, R ? (jl_value_t*)vb->var : a, R ? BOUND_STEP_RIGHT : BOUND_STEP_LEFT };
+    int sub = local_subtype_bound(x, y, e, PARAM_COVARIANT, 1, &step);
     e->bound_channel = saved_channel;
     e->spell_channel = saved_spell;
     e->value_descent = saved_descent;
@@ -1140,7 +1318,8 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     return sub;
 }
 
-static int subtype_left_var(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+// check `x <: y`, where `step` led from a ∀ variable to `x` or `y`
+static int subtype_left_var(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param, jl_bound_step_t *step) JL_CANSAFEPOINT
 {
     if (jl_is_long(x) && jl_is_long(y))
         return jl_unbox_long(x) == jl_unbox_long(y) + e->Loffset;
@@ -1154,7 +1333,20 @@ static int subtype_left_var(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_para
         return 1;
     if (x == (jl_value_t*)jl_any_type && jl_is_datatype(y))
         return 0;
-    return subtype(x, y, e, param);
+    jl_savedenv_t env;
+    jl_bound_step_t *first = begin_bound_step(step, x, y, &env, e);
+    if (first != NULL)
+        return subtype_repeated(step, first, e);
+    int sub = subtype(x, y, e, param);
+    end_bound_step(step, e);
+    return sub;
+}
+
+// check `x <: y` for two ∀ variables
+static NOINLINE int subtype_left_vars(jl_value_t *x, jl_value_t *xub, jl_value_t *y, jl_value_t *ylb, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    jl_bound_step_t left = { x, y, BOUND_STEP_LEFT }, right = { x, y, BOUND_STEP_RIGHT };
+    return subtype_left_var(xub, y, e, param, &left) || subtype_left_var(x, ylb, e, param, &right);
 }
 
 // use the current context to record where a variable occurred, for the purpose
@@ -1299,7 +1491,7 @@ static int var_outside(jl_stenv_t *e, jl_tvar_t *x, jl_tvar_t *y)
     return 0;
 }
 
-static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int depth) JL_CANSAFEPOINT;
+static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int depth, jl_bound_step_t *step) JL_CANSAFEPOINT;
 
 static int reachable_var(jl_value_t *x, jl_tvar_t *y, jl_stenv_t *e) JL_NOTSAFEPOINT;
 
@@ -1326,11 +1518,12 @@ static int subtype_singleton_typevar(jl_value_t *a, jl_tvar_t *v) JL_NOTSAFEPOIN
 // check that type var `b` is <: `a`, and update b's upper bound.
 static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
+    jl_bound_step_t step = { (jl_value_t*)b, a, BOUND_STEP_LEFT };
     if (bb == NULL) {
         if (innervar && e->intersection)
             return 1;
         if (innervar)
-            return subtype_left_var(b->ub, a, e, param);
+            return subtype_left_var(b->ub, a, e, param, &step);
         return singleton_typevar_subtype(b, a);
     }
     record_var_occurrence(bb, e, param);
@@ -1344,19 +1537,20 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         // surrounding tuple body's occurrences.
         int8_t *saved_fb = (int8_t*)alloca(current_env_length(e));
         int nsaved_fb = push_forall_bound_scope(e, saved_fb);
-        int sub = subtype_left_var(bb->ub, a, e, param);
+        int sub = subtype_left_var(bb->ub, a, e, param, &step);
         pop_forall_bound_scope(e, saved_fb, nsaved_fb);
         return sub;
     }
     record_var_pin(bb, a, e, param);
     if (bb->ub == a)
         return 1;
-    if (!((bb->lb == jl_bottom_type && !jl_is_type(a) && !jl_is_typevar(a)) || subtype_ccheck(bb->lb, a, e)))
+    if (!((bb->lb == jl_bottom_type && !jl_is_type(a) && !jl_is_typevar(a)) || subtype_ccheck(bb, a, e, 0)))
         return 0;
     // for this to work we need to compute issub(left,right) before issub(right,left),
     // since otherwise the issub(a, bb.ub) check in var_gt becomes vacuous.
     if (e->intersection) {
-        jl_value_t *ub = intersect_aside(a, bb->ub, e, bb->depth0);
+        jl_bound_step_t meet = { (jl_value_t*)b, a, BOUND_STEP_INTERSECT };
+        jl_value_t *ub = intersect_aside(a, bb->ub, e, bb->depth0, &meet);
         JL_GC_PUSH1(&ub);
         if (ub != (jl_value_t*)b && !reachable_var(ub, b, e))
             bb->ub = ub;
@@ -1378,11 +1572,12 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
 // check that type var `b` is >: `a`, and update b's lower bound.
 static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
+    jl_bound_step_t step = { a, (jl_value_t*)b, BOUND_STEP_RIGHT };
     if (bb == NULL) {
         if (innervar && e->intersection)
             return 1;
         if (innervar)
-            return subtype_left_var(a, b->lb, e, param);
+            return subtype_left_var(a, b->lb, e, param, &step);
         return subtype_singleton_typevar(a, b);
     }
     record_var_occurrence(bb, e, param);
@@ -1395,7 +1590,7 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         // lower bound away from the enclosing tuple body.
         int8_t *saved_fb = (int8_t*)alloca(current_env_length(e));
         int nsaved_fb = push_forall_bound_scope(e, saved_fb);
-        int sub = subtype_left_var(a, bb->lb, e, param);
+        int sub = subtype_left_var(a, bb->lb, e, param, &step);
         pop_forall_bound_scope(e, saved_fb, nsaved_fb);
         return sub;
     }
@@ -1410,7 +1605,7 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
     if (!(bb->ub == (jl_value_t*)jl_any_type && !jl_is_type(a) && !jl_is_typevar(a))) {
         int saved = e->ignore_lb_required;
         e->ignore_lb_required = 1;
-        int ub_ok = subtype_ccheck(a, bb->ub, e);
+        int ub_ok = subtype_ccheck(bb, a, e, 1);
         e->ignore_lb_required = saved;
         if (!ub_ok)
             return 0;
@@ -3143,7 +3338,7 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
             // just like var_lt/var_gt.
             if (xinner && yinner && e->intersection)
                 return 1;
-            return subtype(xub, y, e, param) || subtype(x, ylb, e, param);
+            return subtype_left_vars(x, xub, y, ylb, e, param);
         }
         int xinner = 0;
         jl_varbinding_t *xb = lookup_binding(e, (jl_tvar_t*)x, &xinner);
@@ -3506,9 +3701,11 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e) JL_CANSAFEPOINT
                    local_forall_exists_subtype(v->ub, x, e, PARAM_NONE, 0);
         return x == (jl_value_t*)v;
     }
-    if (!vb->existential)
-        return local_forall_exists_subtype(x, vb->lb, e, PARAM_INVARIANT, !jl_has_free_typevars(x)) &&
-               local_forall_exists_subtype(vb->ub, x, e, PARAM_NONE, 0);
+    if (!vb->existential) {
+        jl_bound_step_t left = { (jl_value_t*)v, x, BOUND_STEP_LEFT }, right = { x, (jl_value_t*)v, BOUND_STEP_RIGHT };
+        return local_subtype_bound(x, vb->lb, e, PARAM_INVARIANT, !jl_has_free_typevars(x), &right) &&
+               local_subtype_bound(vb->ub, x, e, PARAM_NONE, 0, &left);
+    }
     record_var_pin(vb, x, e, PARAM_INVARIANT);
     if (x != jl_bottom_type && vb->lb_certainty < e->bound_channel)
         vb->lb_certainty = e->bound_channel;
@@ -3520,11 +3717,11 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e) JL_CANSAFEPOINT
     int saved_ignore = e->ignore_lb_required;
     if (jl_is_typevar(x))
         e->ignore_lb_required = 1;
-    int ub_ok = subtype_ccheck(x, vb->ub, e);
+    int ub_ok = subtype_ccheck(vb, x, e, 1);
     e->ignore_lb_required = saved_ignore;
     if (!ub_ok)
         return 0;
-    if (vb->ub != x && !subtype_ccheck(vb->lb, x, e))
+    if (vb->ub != x && !subtype_ccheck(vb, x, e, 0))
         return 0;
     int pinned = (vb->lb == vb->ub && vb->lb != jl_bottom_type);
     jl_value_t *lb = vb->ub == x ? simple_join(vb->lb, x) : x;
@@ -3667,7 +3864,8 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->ignore_lb_required = 0;
     e->closed_inputs = 0;
     e->inputs[0] = e->inputs[1] = NULL;
-    e->intersecting = NULL;
+    e->bound_steps = NULL;
+    e->gave_up = 0;
     e->Loffset = 0;
     e->vararg_elements = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
@@ -4163,7 +4361,10 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e2.inputs[0] = e->inputs[0];
     e2.inputs[1] = e->inputs[1];
     e2.Loffset = e->Loffset;
-    return forall_exists_subtype(x, y, &e2, PARAM_NONE);
+    e2.bound_steps = e->bound_steps;
+    int sub = e->gave_up || forall_exists_subtype(x, y, &e2, PARAM_NONE);
+    e->gave_up |= e2.gave_up;
+    return sub;
 }
 
 JL_DLLEXPORT int jl_subtype(jl_value_t *x, jl_value_t *y)
@@ -4392,7 +4593,7 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
 static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only) JL_CANSAFEPOINT;
 
 // intersect in nested union environment, similar to subtype_ccheck
-static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int depth)
+static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int depth, jl_bound_step_t *step)
 {
     // band-aid for #30335
     if (x == (jl_value_t*)jl_any_type && !jl_is_typevar(y))
@@ -4404,6 +4605,16 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
         return y;
     if (obviously_in_union(y, x))
         return x;
+
+    jl_savedenv_t env;
+    jl_bound_step_t *first = begin_bound_step(step, x, y, &env, e);
+    if (first != NULL) {
+        for (jl_bound_step_t *s = step; s != first->prev; s = s->prev) {
+            if (s->kind != BOUND_STEP_INTERSECT_UB)
+                e->gave_up = 1;
+        }
+        return step->y;
+    }
 
     // Consistency check for a typevar bound: covariant occurrences inside this
     // call should not accumulate into the surrounding scope's diagonality
@@ -4436,6 +4647,7 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
     if (bbprev) e->vars->prev = bbprev;
     if (vars) e->vars = vars;
 
+    end_bound_step(step, e);
     pop_consistency_scope(e, saved_cov, nsaved_cov);
     return res;
 }
@@ -4704,21 +4916,16 @@ static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_valu
 static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     int innervar = 0;
+    jl_bound_step_t step = { (jl_value_t*)b, a, param == PARAM_INVARIANT ? BOUND_STEP_INTERSECT : BOUND_STEP_INTERSECT_UB };
     jl_varbinding_t *bb = lookup_binding(e, b, &innervar);
     if (bb == NULL) {
         if (innervar)
-            return R ? intersect_aside(a, b->ub, e, 0) : intersect_aside(b->ub, a, e, 0);
+            return R ? intersect_aside(a, b->ub, e, 0, &step) : intersect_aside(b->ub, a, e, 0, &step);
         if (singleton_typevar_subtype(b, a))
             return (jl_value_t*)b;
         if (subtype_singleton_typevar(a, b))
             return a;
         return jl_bottom_type;
-    }
-    if (reachable_var(bb->lb, b, e) || reachable_var(bb->ub, b, e))
-        return a;
-    for (jl_typeenv_t *f = e->intersecting; f != NULL; f = f->prev) {
-        if (f->var == b && obviously_egal(f->val, a))
-            return a;
     }
     if (bb->lb == bb->ub && jl_is_typevar(bb->lb))
         return R ? intersect(a, bb->lb, e, param) : intersect(bb->lb, a, e, param);
@@ -4745,7 +4952,7 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
                 int old_triangular = e->triangular;
                 // Memorize the side we meet the triangular intersection on.
                 e->triangular = R + 1;
-                ub = R ? intersect_aside(a, bb->ub, e, bb->depth0) : intersect_aside(bb->ub, a, e, bb->depth0);
+                ub = R ? intersect_aside(a, bb->ub, e, bb->depth0, &step) : intersect_aside(bb->ub, a, e, bb->depth0, &step);
                 e->triangular = old_triangular;
             }
             jl_savedenv_t se;
@@ -4779,10 +4986,7 @@ static jl_value_t *intersect_var(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, int
         JL_GC_POP();
         return ub;
     }
-    jl_typeenv_t frame = { b, a, e->intersecting };
-    e->intersecting = &frame;
-    jl_value_t *ub = R ? intersect_aside(a, bb->ub, e, bb->depth0) : intersect_aside(bb->ub, a, e, bb->depth0);
-    e->intersecting = frame.prev;
+    jl_value_t *ub = R ? intersect_aside(a, bb->ub, e, bb->depth0, &step) : intersect_aside(bb->ub, a, e, bb->depth0, &step);
     if (ub == jl_bottom_type)
         return jl_bottom_type;
     if (e->triangular && ((e->triangular - 1) != R)) {
@@ -6068,7 +6272,6 @@ static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_valu
     free_env(&se);
     return ccheck;
 }
-
 static int has_typevar_via_env(jl_value_t *x, jl_tvar_t *t, jl_stenv_t *e)
 {
     if (e->Loffset == 0) {
@@ -6117,6 +6320,8 @@ static int var_always_occurs_as_parameter(jl_value_t *t, jl_tvar_t *var, int par
 
 static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
+    if (e->gave_up)
+        return y;
     if (x == y) return y;
     if (jl_is_typevar(x)) {
         if (jl_is_typevar(y)) {
@@ -6240,7 +6445,8 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                 jl_value_t *ub=NULL, *lb=NULL;
                 JL_GC_PUSH2(&lb, &ub);
                 int d = xx ? xx->depth0 : yy ? yy->depth0 : 0;
-                ub = R ? intersect_aside(yub, xub, e, d) : intersect_aside(xub, yub, e, d);
+                jl_bound_step_t step = { x, y, BOUND_STEP_INTERSECT };
+                ub = R ? intersect_aside(yub, xub, e, d, &step) : intersect_aside(xub, yub, e, d, &step);
                 if (reachable_var(xlb, (jl_tvar_t*)y, e))
                     lb = ylb;
                 else
@@ -6541,7 +6747,7 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
         restore_env(e, &se, 1);
     }
     while (next_union_state(e, 1)) {
-        if (emptiness_only && is[0] != jl_bottom_type)
+        if (e->gave_up || (emptiness_only && is[0] != jl_bottom_type))
             break;
         e->Runions.depth = 0;
         e->Runions.more = 0;
@@ -6582,7 +6788,7 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
     free_env(&se);
     e->vararg_elements = vararg_elements;
     JL_GC_POP();
-    return is[0];
+    return e->gave_up ? y : is[0];
 }
 
 // type intersection entry points

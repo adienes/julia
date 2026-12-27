@@ -3957,3 +3957,36 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+@testset "bounds of variables that lead back to them" begin
+    A = Ref{Union{Ref{T}, Ref{Ref{T}}, T}} where T
+    B = Ref{Union{Ref{T}, T}} where T
+    C = Ref{Union{Ref{T}, Ref{Ref{Ref{T}}}}} where T
+    D = Ref{Union{Ref{T}, Ref{Ref{T}}}} where T
+    @test !(Ref{Ref{A}} <: A)
+    @test !(Ref{Ref{Union{A, Ref{A}}}} <: A)
+    @test !(Ref{Ref{C}} <: C)
+    @test !(Ref{Ref{Union{B, Ref{B}}}} <: D)
+    @test Tuple{A, Ref{Ref{A}}} <: (Tuple{S, Union{S, Ref{S}}} where S)
+    @test Ref{Ref{Tuple{Union{Int, String}, Ref{Union{Int, S}}}} where S} <: (Ref{>:Ref{Tuple{T, Ref{T}}}} where T)
+    E = Ref{Union{Ref{S}, Ref{Ref{T}}}} where {S, T<:Ref{S}}
+    @test !(Ref{Ref{E}} <: E)
+    f(::Type{<:A}) = 1
+    f(::Type) = 2
+    @test f(Ref{Ref{A}}) == 2
+
+    X = Tuple{Ref{S}, Ref{T}} where {S, S<:T<:Ref{S}}
+    Y = Tuple{Ref{S}, Ref{T}} where {S, S<:T<:Ref{Ref{S}}}
+    W = Tuple{Ref{Union{}}, Ref{Union{}}}
+    @test W <: typeintersect(Tuple{Ref{T}, Ref{S}} where {S, S<:T<:Ref{S}}, X)
+    @test Tuple{Tuple{W}, Ref{Int}} <: typeintersect(Tuple{Tuple{Union{Ref{Int}, Y}}, Ref{Int}},
+                                                     Tuple{Tuple{S}, Ref{T}} where {T, S<:Union{Ref{T}, X}})
+    @test NTuple{3, Ref{Union{}}} <: typeintersect(Tuple{Ref{T}, Ref{T}, Ref{S}} where {S, S<:T<:Ref{S}},
+                                                   Tuple{Ref{S}, U, Ref{S}} where {S, S<:T<:Ref{Ref{S}}, U<:Ref{T}})
+    X = Tuple{Ref{S}, T, Ref{S}} where {S, T<:Ref{S}}
+    Y = Tuple{S, T, Ref{Ref{T}}} where {S, S<:T<:Ref{S}}
+    @test typeintersect(X, Y) == Y
+    g(::Vector{S}, ::Vector{T}) where {S, S<:T<:Vector{S}} = 1
+    g(::Vector{T}, ::Vector{S}) where {S, S<:T<:Vector{S}} = 2
+    @test length(methods(g)) == 2
+end
