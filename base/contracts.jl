@@ -1,0 +1,776 @@
+# This file is a part of Julia. License is MIT: https://julialang.org/license
+
+"""
+    Base.Experimental.Contracts
+
+Experimental out-of-line modular Design-by-Contract and static `IRCode`
+verification surface for Julia.
+
+Core surface:
+- `@contract` — attach a statically verifiable contract to an existing method
+- `@axiom` — attach a trusted ground-truth contract to an existing concrete method
+- `@requires` / `@ensures` / `@modifies` / `@old` — contract clause syntax
+- `@code_verified` / `@test_verified` / `verify` / `audit_inbounds` — static verification & auditing
+  (delegated to `Compiler.ContractsVerifier`)
+
+!!! warning
+    Experimental API. Subject to change or removal without deprecation.
+"""
+module Contracts
+
+using Base: Meta, code_ircode_by_type, Compiler
+
+export @contract, @axiom, @requires, @ensures, @modifies, @old,
+       @code_verified, @test_verified,
+       ContractDefinitionError, ClauseMeta, ContractMetadata,
+       contract_of, inherited_contracts,
+       audit_inbounds, verify, check_rcjulia
+
+# ============================================================================
+# 1. Error Type & `@old` Capture Marker
+# ============================================================================
+
+struct ContractDefinitionError <: Exception
+    msg::String
+    file::Symbol
+    line::Int
+end
+
+function Base.showerror(io::IO, e::ContractDefinitionError)
+    print(io, "ContractDefinitionError (", e.file, ":", e.line, "): ", e.msg)
+end
+
+# Opaque marker for `@old(expr)` inside `@ensures` predicates.
+# Each `@old(expr)` is compiled to its own standalone pre-state helper function and
+# invoked via `@noinline _old_call(fn, args...)`, preserving the pre-state evaluation
+# boundary even across branches, calls, and CSE.
+@noinline _old_call(f, args...) = Core.compilerbarrier(:const, f(args...))
+
+# ============================================================================
+# 2. Method-Bound Contract Metadata (Precompile-Safe Out-of-Line Dispatch)
+# ============================================================================
+
+struct ClauseMeta
+    kind::Symbol               # :requires | :ensures
+    expr_str::String           # cleaned source text of the clause
+    file::Symbol
+    line::Int
+    pred_fn::Any               # generated standalone predicate function object
+end
+
+"""
+    ContractMetadata
+
+Immutable contract descriptor attached out-of-line to a `Method` via exact-signature
+dispatch:
+- `is_axiom == false` (`@contract`): untrusted; must be proved against the method body
+  by `verify`, and survives method redefinition so the new body is re-proved.
+- `is_axiom == true` (`@axiom`): trusted ground truth bound to the specific `Method`
+  object; invalidated automatically if the method is redefined.
+"""
+struct ContractMetadata
+    func_name::Symbol
+    mod::Module
+    requires::Tuple{Vararg{ClauseMeta}}
+    ensures::Tuple{Vararg{ClauseMeta}}
+    modifies::Union{Nothing, Tuple{Vararg{Int}}}  # 1-based predicate arg indices (2 = first helper param), or nothing = unconstrained
+    inherit::Bool
+    inherit_reason::String
+    is_axiom::Bool
+    file::Symbol
+    line::Int
+    has_self_param::Bool       # true if predicates take callable `self` as leading arg
+end
+
+# Precompile-safe own-only out-of-line dispatch tables:
+# - `_axiom_for(::Type{sig})    -> (Method, ContractMetadata)` (dies on method redefinition)
+# - `_contract_for(::Type{sig}) -> (Type, ContractMetadata)`   (survives redefinition so new body is re-proved)
+_axiom_for(@nospecialize(::Type)) = nothing
+_contract_for(@nospecialize(::Type)) = nothing
+
+"""
+    contract_of(m::Method; world::Union{UInt, Nothing}=nothing) -> Union{ContractMetadata, Nothing}
+
+Return the **own** `ContractMetadata` attached to `m` (via `@contract` or `@axiom`),
+or `nothing`. Pass `world` when querying from compiler inference at a specific world age.
+"""
+function contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
+    if world !== nothing
+        mt = Base._methods_by_ftype(Tuple{typeof(_axiom_for), DataType}, -1, world)
+        (mt === nothing || isempty(mt)) && return nothing
+    end
+    ax = world === nothing ? _axiom_for(m.sig) : Base.invoke_in_world(world, _axiom_for, m.sig)
+    if ax isa Tuple{Method, ContractMetadata}
+        ax_m, ax_meta = ax
+        if ax_m === m
+            return ax_meta
+        end
+    end
+    if world !== nothing
+        mt_c = Base._methods_by_ftype(Tuple{typeof(_contract_for), DataType}, -1, world)
+        (mt_c === nothing || isempty(mt_c)) && return nothing
+    end
+    ct = world === nothing ? _contract_for(m.sig) : Base.invoke_in_world(world, _contract_for, m.sig)
+    if ct isa Tuple{Type, ContractMetadata}
+        decl_sig, ct_meta = ct
+        if m.sig == decl_sig || (m.sig <: decl_sig && decl_sig <: m.sig)
+            return ct_meta
+        end
+    end
+    return nothing
+end
+
+predicate_function(meta::ContractMetadata, clause::ClauseMeta) = clause.pred_fn
+
+"""
+    inherited_contracts(m::Method) -> Vector{Pair{Method, ContractMetadata}}
+
+Find non-axiom contracts attached to strictly less-specific methods of the same
+generic function as `m`. Inherited contracts act strictly as **obligations**,
+never as caller assumptions.
+"""
+function inherited_contracts(m::Method)
+    out = Pair{Method, ContractMetadata}[]
+    tvs = TypeVar[]
+    sig_u = m.sig
+    while sig_u isa UnionAll
+        push!(tvs, sig_u.var)
+        sig_u = sig_u.body
+    end
+    ft = sig_u.parameters[1]
+    query_tt = Tuple{ft, Vararg{Any}}
+    for tv in reverse(tvs)
+        query_tt = UnionAll(tv, query_tt)
+    end
+    mt = Base._methods_by_ftype(query_tt, -1, Base.get_world_counter())
+    mt === nothing && return out
+    for mm in mt
+        other = mm.method
+        other === m && continue
+        if m.sig <: other.sig && !(other.sig <: m.sig)
+            c = contract_of(other)
+            if c !== nothing && !c.is_axiom
+                push!(out, other => c)
+            end
+        end
+    end
+    return out
+end
+
+# ============================================================================
+# 3. Macro AST Parsing Helpers
+# ============================================================================
+
+function _deterministic_id(mod::Module, sig_ex, file::Symbol)
+    return string(hash((nameof(mod), Base.remove_linenums!(Base.copy_exprs(sig_ex)), file)), base=16)
+end
+
+function _strip_where(sig)
+    where_params = Any[]
+    cur = sig
+    while Meta.isexpr(cur, :where)
+        append!(where_params, cur.args[2:end])
+        cur = cur.args[1]
+    end
+    return cur, where_params
+end
+
+_wrap_where(sig, where_params) = isempty(where_params) ? sig : Expr(:where, sig, where_params...)
+
+function _extract_func_name(call_sig)
+    f = call_sig.args[1]
+    if f isa Symbol
+        return f
+    elseif Meta.isexpr(f, :(.)) && length(f.args) == 2 && f.args[2] isa QuoteNode
+        return f.args[2].value::Symbol
+    elseif Meta.isexpr(f, :curly)
+        return _extract_func_name(Expr(:call, f.args[1]))
+    elseif Meta.isexpr(f, :(::))
+        return length(f.args) == 2 && f.args[1] isa Symbol ? f.args[1] : :callable
+    end
+    return :anonymous
+end
+
+function _mentions_sym(ex, syms)
+    ex isa Symbol && return ex in syms
+    ex isa Expr || return false
+    (ex.head === :quote || ex.head === :inert || ex.head === :line) && return false
+    if ex.head === :(.) && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        return _mentions_sym(ex.args[1], syms)
+    elseif ex.head === :kw && length(ex.args) == 2
+        return _mentions_sym(ex.args[2], syms)
+    end
+    return any(a -> _mentions_sym(a, syms), ex.args)
+end
+
+function _unwrap_single_blocks(ex)
+    ex isa Expr || return ex
+    if ex.head === :block && length(ex.args) == 1
+        return _unwrap_single_blocks(ex.args[1])
+    elseif ex.head === :macrocall && length(ex.args) >= 2
+        return Expr(:macrocall, _unwrap_single_blocks(ex.args[1]), nothing,
+                    Any[_unwrap_single_blocks(a) for a in ex.args[3:end]]...)
+    end
+    return Expr(ex.head, Any[_unwrap_single_blocks(a) for a in ex.args]...)
+end
+
+function _clean_expr_str(ex)
+    cleaned = _unwrap_single_blocks(Base.remove_linenums!(Base.copy_exprs(ex)))
+    if Meta.isexpr(cleaned, :(->)) && length(cleaned.args) == 2
+        return string(cleaned.args[1]) * " -> " * string(cleaned.args[2])
+    end
+    return string(cleaned)
+end
+
+function _normalize_param(arg, idx::Int)
+    synth() = Symbol("#contract_arg_", idx)
+    if arg isa Symbol
+        nm = arg === :_ ? synth() : arg
+        return (param=nm, type_expr=:Any, user_names=(arg === :_ ? Symbol[] : Symbol[arg]))
+    elseif Meta.isexpr(arg, :(...))
+        inner = _normalize_param(arg.args[1], idx)
+        return (param=Expr(:(...), inner.param), type_expr=:(Vararg{$(inner.type_expr)}), user_names=inner.user_names)
+    elseif Meta.isexpr(arg, :(::)) && length(arg.args) == 1
+        nm = synth()
+        t = arg.args[1]
+        return (param=Expr(:(::), nm, t), type_expr=t, user_names=Symbol[])
+    elseif Meta.isexpr(arg, :(::)) && length(arg.args) == 2
+        lhs, t = arg.args[1], arg.args[2]
+        if lhs isa Symbol
+            nm = lhs === :_ ? synth() : lhs
+            return (param=Expr(:(::), nm, t), type_expr=t, user_names=(lhs === :_ ? Symbol[] : Symbol[lhs]))
+        end
+    end
+    nm = synth()
+    return (param=nm, type_expr=:Any, user_names=Symbol[])
+end
+
+function _helper_call_arg(hp)
+    if hp isa Symbol
+        return hp
+    elseif Meta.isexpr(hp, :(::)) && length(hp.args) == 2
+        return hp.args[1]
+    elseif Meta.isexpr(hp, :(...))
+        return Expr(:(...), _helper_call_arg(hp.args[1]))
+    end
+    return hp
+end
+
+function _rewrite_old_exprs(ex, forbidden::Set{Symbol}, file::Symbol, line::Int,
+                            old_defs::Vector{Any}, helper_params::Vector{Any},
+                            helper_call_args::Vector{Any}, where_params::Vector{Any},
+                            pfx::String, func_name::Symbol, uid::String, ens_idx::Int)
+    ex isa Expr || return ex
+    (ex.head === :quote || ex.head === :inert || ex.head === :line) && return ex
+    if ex.head === :macrocall && (ex.args[1] === Symbol("@old") ||
+            (Meta.isexpr(ex.args[1], :(.)) && ex.args[1].args[2] === QuoteNode(Symbol("@old"))))
+        macro_lnn = ex.args[2]
+        mfile = macro_lnn isa LineNumberNode && macro_lnn.file !== nothing ? macro_lnn.file : file
+        mline = macro_lnn isa LineNumberNode ? macro_lnn.line : line
+        length(ex.args) == 3 || throw(ContractDefinitionError("`@old` expects exactly one expression argument", mfile, mline))
+        inner = ex.args[3]
+        for b in forbidden
+            if _mentions_sym(inner, (b,))
+                throw(ContractDefinitionError(
+                    "`@old` cannot reference bound variable `$b` which does not exist before the call",
+                    mfile, mline))
+            end
+        end
+        oid = length(old_defs) + 1
+        osym = Symbol("#", pfx, "_old_", func_name, "_", uid, "_", ens_idx, "_", oid)
+        osig = _wrap_where(Expr(:call, osym, helper_params...), where_params)
+        push!(old_defs, esc(Expr(:function, osig, Expr(:block, LineNumberNode(mline, mfile), inner))))
+        return Expr(:call, _old_call, osym, helper_call_args...)
+    end
+    return Expr(ex.head, Any[_rewrite_old_exprs(a, forbidden, file, line, old_defs, helper_params,
+                                                helper_call_args, where_params, pfx, func_name, uid, ens_idx)
+                             for a in ex.args]...)
+end
+
+struct _ParsedClause
+    kind::Symbol               # :requires | :ensures
+    expr_str::String
+    file::Symbol
+    line::Int
+    binder_kind::Symbol        # :none | :single | :tuple
+    binder_syms::Vector{Symbol}
+    body_expr::Any
+end
+
+function _is_contract_clause_call(ex)
+    Meta.isexpr(ex, :macrocall) || return nothing
+    mname = ex.args[1]
+    sym = mname isa Symbol ? mname :
+          (Meta.isexpr(mname, :(.)) && length(mname.args) == 2 && mname.args[2] isa QuoteNode ? mname.args[2].value : nothing)
+    sym === Symbol("@requires") && return :requires
+    sym === Symbol("@ensures") && return :ensures
+    sym === Symbol("@modifies") && return :modifies
+    return nothing
+end
+
+function _parse_modifies_clause(ex::Expr, default_file::Symbol, default_line::Int,
+                                param_to_idx::Dict{Symbol, Int})
+    lnn = ex.args[2]
+    file = lnn isa LineNumberNode && lnn.file !== nothing ? lnn.file : default_file
+    line = lnn isa LineNumberNode ? lnn.line : default_line
+    raw_items = Any[]
+    for a in ex.args[3:end]
+        if Meta.isexpr(a, :tuple)
+            append!(raw_items, a.args)
+        else
+            push!(raw_items, a)
+        end
+    end
+    idxs = Int[]
+    for item in raw_items
+        item isa Symbol || throw(ContractDefinitionError(
+            "`@modifies` expects parameter names (e.g. `@modifies v` or `@modifies v, w`), got `$item`",
+            file, line))
+        haskey(param_to_idx, item) || throw(ContractDefinitionError(
+            "`@modifies` target `$item` is not a named parameter of this signature",
+            file, line))
+        push!(idxs, param_to_idx[item])
+    end
+    return idxs
+end
+
+function _parse_clause_macrocall(ex::Expr, default_file::Symbol, default_line::Int, param_names::Set{Symbol})
+    kind = _is_contract_clause_call(ex)
+    kind === nothing && return nothing
+    lnn = ex.args[2]
+    file = lnn isa LineNumberNode && lnn.file !== nothing ? lnn.file : default_file
+    line = lnn isa LineNumberNode ? lnn.line : default_line
+    cargs = ex.args[3:end]
+    length(cargs) == 1 || throw(ContractDefinitionError("`@$kind` expects exactly one predicate expression", file, line))
+    pred_raw = cargs[1]
+    expr_str = _clean_expr_str(pred_raw)
+
+    kind === :requires && return _ParsedClause(:requires, expr_str, file, line, :none, Symbol[], pred_raw)
+
+    # `@ensures` forms:
+    # 1. `@ensures expr`              (unused return value)
+    # 2. `@ensures res -> expr`       (single return value)
+    # 3. `@ensures ((a, b),) -> expr` (standard Julia 1-tuple destructuring with exact arity check)
+    if Meta.isexpr(pred_raw, :(->))
+        lhs, rhs = pred_raw.args[1], pred_raw.args[2]
+        if lhs isa Symbol
+            return _ParsedClause(:ensures, expr_str, file, line, :single, Symbol[lhs], rhs)
+        elseif Meta.isexpr(lhs, :tuple) && length(lhs.args) == 1 && Meta.isexpr(lhs.args[1], :tuple)
+            tsyms = Symbol[]
+            for e in lhs.args[1].args
+                e isa Symbol || throw(ContractDefinitionError(
+                    "`@ensures` tuple binder must contain plain identifiers, got `$e`", file, line))
+                push!(tsyms, e)
+            end
+            isempty(tsyms) && throw(ContractDefinitionError("`@ensures` tuple binder cannot be empty", file, line))
+            return _ParsedClause(:ensures, expr_str, file, line, :tuple, tsyms, rhs)
+        elseif Meta.isexpr(lhs, :tuple)
+            hint = "((" * join(string.(lhs.args), ", ") * "),) -> ..."
+            throw(ContractDefinitionError(
+                "`@ensures` receives a single return value; for tuple destructuring use standard Julia syntax `$hint`",
+                file, line))
+        else
+            throw(ContractDefinitionError("unsupported `@ensures` binder `$lhs`; use `res -> expr` or `((a, b),) -> expr`", file, line))
+        end
+    else
+        if !(:result in param_names) && _mentions_sym(pred_raw, (:result,))
+            throw(ContractDefinitionError(
+                "`@ensures` references `result` without binding it; use `@ensures result -> $expr_str`",
+                file, line))
+        end
+        return _ParsedClause(:ensures, expr_str, file, line, :none, Symbol[], pred_raw)
+    end
+end
+
+# Exact-signature method lookup supporting functions, `where T`, `Vararg`, and callable structs.
+function _find_exact_method(@nospecialize(decl_sig::Type), tag_name::String, file::Symbol, line::Int)
+    mt = Base._methods_by_ftype(decl_sig, -1, Base.get_world_counter())
+    if mt !== nothing
+        for mm in mt
+            m = mm.method
+            if m.sig == decl_sig || (m.sig <: decl_sig && decl_sig <: m.sig)
+                return m
+            end
+        end
+    end
+    throw(ContractDefinitionError(
+        "`$tag_name` requires exact signature equality with an existing method (no method matching `$decl_sig`)",
+        file, line))
+end
+
+# ============================================================================
+# 4. Core Macros: `@contract`, `@axiom`, `@requires`, `@ensures`, `@old`
+# ============================================================================
+
+macro requires(args...)
+    throw(ContractDefinitionError("`@requires` must be used inside `@contract` or `@axiom`",
+                                  __source__.file === nothing ? :none : __source__.file, __source__.line))
+end
+
+macro ensures(args...)
+    throw(ContractDefinitionError("`@ensures` must be used inside `@contract` or `@axiom`",
+                                  __source__.file === nothing ? :none : __source__.file, __source__.line))
+end
+
+macro modifies(args...)
+    throw(ContractDefinitionError("`@modifies` must be used inside `@contract` or `@axiom`",
+                                  __source__.file === nothing ? :none : __source__.file, __source__.line))
+end
+
+macro old(args...)
+    throw(ContractDefinitionError("`@old` must be used inside an `@ensures` clause",
+                                  __source__.file === nothing ? :none : __source__.file, __source__.line))
+end
+
+"""
+    @contract [inherit=false "reason"] f(x::T, ...) begin
+        @requires ...
+        @ensures res -> ...
+    end
+
+Attach an out-of-line, statically verifiable contract (`is_axiom = false`) to an
+existing method matching `f(x::T, ...)` exactly. Untrusted: callers may assume
+its `@ensures` only after `verify` proves it against the method's body. Survives
+method redefinition so the new implementation is automatically re-verified.
+"""
+macro contract(args...)
+    return _expand_contract_decl(__module__, __source__, args, false)
+end
+
+"""
+    @axiom f(x::T, ...) begin
+        @requires ...
+        @ensures res -> ...
+    end
+
+Attach an out-of-line, own-only trusted ground-truth contract (`is_axiom = true`)
+to an existing concrete method matching `f(x::T, ...)` exactly. Bound to the
+specific `Method` object so redefining the method invalidates the axiom.
+"""
+macro axiom(sig_expr, block_expr)
+    return _expand_contract_decl(__module__, __source__, (sig_expr, block_expr), true)
+end
+
+function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple, is_axiom::Bool)
+    file = src.file === nothing ? :none : src.file
+    line = src.line
+    tag_name = is_axiom ? "@axiom" : "@contract"
+
+    inherit = true
+    inherit_reason = ""
+    idx = 1
+    n = length(raw_args)
+    while idx <= n - 2
+        arg = raw_args[idx]
+        if !is_axiom && Meta.isexpr(arg, :(=)) && arg.args[1] === :inherit
+            arg.args[2] isa Bool || throw(ContractDefinitionError("`inherit` option must be a Bool literal", file, line))
+            inherit = arg.args[2]::Bool
+            if !inherit
+                if idx + 1 <= n - 2 && raw_args[idx + 1] isa String
+                    inherit_reason = raw_args[idx + 1]::String
+                    idx += 1
+                else
+                    throw(ContractDefinitionError("`@contract inherit=false` requires a mandatory reason string", file, line))
+                end
+            end
+        else
+            throw(ContractDefinitionError("unexpected option `$arg` to `$tag_name`", file, line))
+        end
+        idx += 1
+    end
+
+    if n - idx + 1 != 2
+        throw(ContractDefinitionError(
+            "`$tag_name` expects a method signature and a clause block, e.g. `$tag_name f(x::Int) begin @requires x > 0 end`",
+            file, line))
+    end
+    sig_expr = raw_args[idx]
+    block_expr = raw_args[idx + 1]
+
+    sig_no_where, where_params = _strip_where(sig_expr)
+    Meta.isexpr(sig_no_where, :call) ||
+        throw(ContractDefinitionError("`$tag_name` signature must be a call form like `f(x::Int)` or `(s::MyType)(x::Int)`", file, line))
+
+    call_head = sig_no_where.args[1]
+    func_name = _extract_func_name(sig_no_where)
+    raw_params = Any[]
+    for a in sig_no_where.args[2:end]
+        Meta.isexpr(a, :parameters) && throw(ContractDefinitionError("`$tag_name` does not support keyword signatures in v1", file, line))
+        push!(raw_params, a)
+    end
+
+    param_names = Set{Symbol}()
+    helper_params = Any[]
+    has_self_param = false
+    if Meta.isexpr(call_head, :(::))
+        has_self_param = true
+        if length(call_head.args) == 2 && call_head.args[1] isa Symbol && call_head.args[1] !== :_
+            self_sym = call_head.args[1]
+            self_type = call_head.args[2]
+            push!(param_names, self_sym)
+            push!(helper_params, call_head)
+        else
+            self_sym = Symbol("#contract_self")
+            self_type = call_head.args[end]
+            push!(helper_params, Expr(:(::), self_sym, self_type))
+        end
+        head_type_expr = self_type
+    else
+        head_type_expr = :(Core.Typeof($(call_head)))
+    end
+
+    arg_types = Any[]
+    for (pidx, p) in enumerate(raw_params)
+        np = _normalize_param(p, pidx)
+        push!(helper_params, np.param)
+        push!(arg_types, np.type_expr)
+        for u in np.user_names; push!(param_names, u); end
+    end
+    for wp in where_params
+        wnm = wp isa Symbol ? wp : (Meta.isexpr(wp, :(<:)) || Meta.isexpr(wp, :(>:)) ? wp.args[1] : nothing)
+        wnm isa Symbol && push!(param_names, wnm)
+    end
+
+    # Map each named helper parameter to its 1-based predicate argument index (2 = first helper param),
+    # tracking which parameters are `Vararg` (disallowed in `@modifies` to avoid partial framing).
+    param_to_idx = Dict{Symbol, Int}()
+    vararg_params = Set{Symbol}()
+    for (hi, hp) in enumerate(helper_params)
+        pnm = hp isa Symbol ? hp :
+              (Meta.isexpr(hp, :(::)) && length(hp.args) == 2 && hp.args[1] isa Symbol ? hp.args[1] : nothing)
+        if pnm isa Symbol
+            param_to_idx[pnm] = hi + 1
+            if Meta.isexpr(hp, :(::)) && length(hp.args) == 2
+                pt = hp.args[2]
+                if pt === :Vararg || (Meta.isexpr(pt, :curly) && pt.args[1] === :Vararg) ||
+                   (Meta.isexpr(pt, :(.)) && length(pt.args) == 2 && pt.args[2] === QuoteNode(:Vararg))
+                    push!(vararg_params, pnm)
+                end
+            end
+        end
+    end
+
+    stmts = Meta.isexpr(block_expr, :block) ? block_expr.args : Any[block_expr]
+    req_meta_exprs = Any[]
+    ens_meta_exprs = Any[]
+    modifies_idxs = nothing
+    helper_defs = Any[]
+    uid = _deterministic_id(mod, sig_expr, file)
+    pfx = is_axiom ? "axiom" : "contract"
+
+    for st in stmts
+        st isa LineNumberNode && continue
+        if _is_contract_clause_call(st) === :modifies
+            for a in st.args[3:end]
+                items = Meta.isexpr(a, :tuple) ? a.args : Any[a]
+                for item in items
+                    if item isa Symbol && (item in vararg_params)
+                        throw(ContractDefinitionError(
+                            "`@modifies` does not support `Vararg` parameter `$item`", file, line))
+                    end
+                end
+            end
+            m_idxs = _parse_modifies_clause(st, file, line, param_to_idx)
+            if modifies_idxs === nothing
+                modifies_idxs = Int[]
+            end
+            for mi in m_idxs
+                mi in modifies_idxs || push!(modifies_idxs, mi)
+            end
+            continue
+        end
+        cl = _parse_clause_macrocall(st, file, line, param_names)
+        cl === nothing && throw(ContractDefinitionError("unexpected statement in `$tag_name`: `$st`", file, line))
+
+        if cl.kind === :requires
+            psym = Symbol("#", pfx, "_req_", func_name, "_", uid, "_", length(req_meta_exprs) + 1)
+            psig = _wrap_where(Expr(:call, psym, helper_params...), where_params)
+            push!(helper_defs, esc(Expr(:function, psig, Expr(:block, LineNumberNode(cl.line, cl.file), Expr(:meta, :inline), cl.body_expr))))
+            push!(req_meta_exprs, :($(ClauseMeta)(:requires, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line), $(esc(psym)))))
+        else
+            ens_idx = length(ens_meta_exprs) + 1
+            helper_call_args = Any[_helper_call_arg(hp) for hp in helper_params]
+            old_defs = Any[]
+            rewritten_body = _rewrite_old_exprs(cl.body_expr, Set{Symbol}(cl.binder_syms), cl.file, cl.line,
+                                                old_defs, helper_params, helper_call_args, where_params,
+                                                pfx, func_name, uid, ens_idx)
+            append!(helper_defs, old_defs)
+            psym = Symbol("#", pfx, "_ens_", func_name, "_", uid, "_", ens_idx)
+            ret_arg_raw = gensym(:ret_val)
+            psig = _wrap_where(Expr(:call, psym, ret_arg_raw, helper_params...), where_params)
+            unpack = Any[LineNumberNode(cl.line, cl.file), Expr(:meta, :inline)]
+            if cl.binder_kind === :single
+                push!(unpack, :(local $(cl.binder_syms[1]) = $ret_arg_raw))
+            elseif cl.binder_kind === :tuple
+                arity = length(cl.binder_syms)
+                push!(unpack, :(($ret_arg_raw isa Tuple && length($ret_arg_raw) == $arity) || return false))
+                for (ti, tsym) in enumerate(cl.binder_syms)
+                    push!(unpack, :(local $tsym = $ret_arg_raw[$ti]))
+                end
+            end
+            push!(helper_defs, esc(Expr(:function, psig, Expr(:block, unpack..., rewritten_body))))
+            push!(ens_meta_exprs, :($(ClauseMeta)(:ensures, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line), $(esc(psym)))))
+        end
+    end
+
+    modifies_tuple = modifies_idxs === nothing ? nothing : Tuple(sort!(modifies_idxs))
+    meta_expr = :($(ContractMetadata)(
+        $(QuoteNode(func_name)), $mod,
+        ($(req_meta_exprs...),), ($(ens_meta_exprs...),),
+        $modifies_tuple, $inherit, $inherit_reason, $is_axiom,
+        $(QuoteNode(file)), $line, $has_self_param))
+
+    decl_sig_expr = _wrap_where(Expr(:curly, :Tuple, head_type_expr, arg_types...), where_params)
+    dsym, msym, prevsym, metasym = esc(gensym(:decl_sig)), esc(gensym(:target_m)), esc(gensym(:prev_meta)), esc(gensym(:meta))
+    macro_name = is_axiom ? "@axiom" : "@contract"
+    bind_expr = is_axiom ?
+        :($(Contracts)._axiom_for(::Type{$msym.sig}) = ($msym, $metasym)) :
+        :($(Contracts)._contract_for(::Type{$dsym}) = ($dsym, $metasym))
+    reg_expr = quote
+        let $dsym = $(esc(decl_sig_expr))
+            $msym = $(_find_exact_method)($dsym, $macro_name, $(QuoteNode(file)), $line)
+            $prevsym = $(contract_of)($msym)
+            if $prevsym !== nothing && !($prevsym.is_axiom == $is_axiom && $prevsym.mod === $mod && $prevsym.file === $(QuoteNode(file)))
+                throw($(ContractDefinitionError)(
+                    "method already has a `@contract` or `@axiom`; duplicate contracts are disallowed",
+                    $(QuoteNode(file)), $line))
+            end
+            $metasym = $meta_expr
+            $bind_expr
+            $msym
+        end
+    end
+    return Expr(:block, helper_defs..., reg_expr)
+end
+
+# ============================================================================
+# 5. Verifier Delegation Layer (`Compiler.ContractsVerifier`)
+# ============================================================================
+
+const _VERIFIER_MODULE = Ref{Union{Nothing, Module}}(nothing)
+
+function set_verifier_module!(mod::Union{Nothing, Module})
+    _VERIFIER_MODULE[] = mod
+    return mod
+end
+
+function _verifier_module()
+    m = _VERIFIER_MODULE[]
+    m !== nothing && return m
+    rc = Base.REFLECTION_COMPILER[]
+    if rc !== nothing && isdefined(rc, :ContractsVerifier)
+        return getfield(rc, :ContractsVerifier)::Module
+    end
+    if isdefined(Base.Compiler, :ContractsVerifier)
+        return Base.Compiler.ContractsVerifier
+    end
+    for (_, lmod) in Base.loaded_modules
+        if nameof(lmod) === :Compiler && isdefined(lmod, :ContractsVerifier)
+            return getfield(lmod, :ContractsVerifier)::Module
+        end
+    end
+    error("`Compiler.ContractsVerifier` is not loaded; load `Compiler` or call `Base.Experimental.Contracts.set_verifier_module!`")
+end
+
+audit_inbounds(@nospecialize(f), @nospecialize(argtypes::Tuple); kwargs...) =
+    _verifier_module().audit_inbounds(f, argtypes; kwargs...)
+
+verify(@nospecialize(f), @nospecialize(argtypes::Tuple); kwargs...) =
+    _verifier_module().verify(f, argtypes; kwargs...)
+
+check_rcjulia(@nospecialize(f), @nospecialize(argtypes::Tuple)) =
+    _verifier_module().check_rcjulia(f, argtypes)
+
+function _parse_call_macro_expr(ex)
+    Meta.isexpr(ex, :call) || error("expected a call expression like `f(args...)`, got `$ex`")
+    return ex.args[1], ex.args[2:end]
+end
+
+macro code_verified(ex)
+    f, args = _parse_call_macro_expr(ex)
+    quote
+        $(verify)($(esc(f)), ($(map(a -> :(Core.Typeof($(esc(a)))), args)...),))
+    end
+end
+
+function _check_test_verified(rep)
+    has_bad = any(o -> o.status !== :proved && o.status !== :trusted, rep.obligations)
+    if has_bad || !rep.rcjulia_ok
+        error("`@test_verified` failed:\n" * sprint(show, rep))
+    end
+    return rep
+end
+
+# Built-in ground-truth `@axiom`s for concrete Base `Vector` mutator primitives:
+# - `@modifies` on an `@axiom` promises BOTH that no unlisted caller-visible heap state is
+#   mutated AND that no new memory sharing is introduced with any other array (neither copying
+#   an existing array's `:ref` nor assigning the same fresh `Memory` to two modified targets).
+# - Every method below takes no user-callback arguments (no user `convert` or custom `Integer`
+#   conversions) and strictly mutates `a`.
+@axiom Base._growend_internal!(a::Vector, delta::Int, len::Int) begin
+    @modifies a
+    @ensures length(a) == @old(length(a))
+    @ensures delta >= 0 && len >= 0 ? (length(a.ref.mem) - (Core.memoryrefoffset(a.ref) - 1) >= len + delta && len + delta >= len) : true
+end
+
+@axiom Base._growbeg_internal!(a::Vector, delta::Int, len::Int) begin
+    @modifies a
+    @ensures length(a) == @old(length(a))
+end
+
+@axiom Base._push!(a::Vector{T}, item::T) where {T} begin
+    @modifies a
+    @ensures length(a) == @old(length(a)) + 1
+    @ensures !isempty(a)
+    @ensures a[end] === item
+end
+
+@axiom Base.push!(a::Vector{Any}, x) begin
+    @modifies a
+    @ensures length(a) == @old(length(a)) + 1
+    @ensures !isempty(a)
+    @ensures a[end] === x
+end
+
+@axiom Base._pushfirst!(a::Vector{T}, item::T) where {T} begin
+    @modifies a
+    @ensures length(a) == @old(length(a)) + 1
+    @ensures !isempty(a)
+    @ensures a[1] === item
+end
+
+@axiom Base.pushfirst!(a::Vector{Any}, x) begin
+    @modifies a
+    @ensures length(a) == @old(length(a)) + 1
+    @ensures !isempty(a)
+    @ensures a[1] === x
+end
+
+@axiom Base.pop!(a::Vector) begin
+    @requires !isempty(a)
+    @modifies a
+    @ensures length(a) == @old(length(a)) - 1
+    @ensures r -> r === @old(a[end])
+end
+
+@axiom Base.popfirst!(a::Vector) begin
+    @requires !isempty(a)
+    @modifies a
+    @ensures length(a) == @old(length(a)) - 1
+    @ensures r -> r === @old(a[1])
+end
+
+@axiom Base.empty!(a::Vector) begin
+    @modifies a
+    @ensures length(a) == 0
+    @ensures isempty(a)
+end
+
+macro test_verified(ex)
+    f, argtypes = _parse_call_macro_expr(ex)
+    quote
+        $(_check_test_verified)($(verify)($(esc(f)), ($(map(esc, argtypes)...),)))
+    end
+end
+
+end # module Contracts

@@ -2007,3 +2007,1197 @@ if !Sys.iswindows() && !running_under_rr()
         end
     end
 end
+
+# Base.Experimental.Contracts: out-of-line `@contract`/`@axiom`, static verifier, soundness regressions, and Base @inbounds auditing
+@testset "Base.Experimental.Contracts" begin
+    @test isempty(Test.detect_closure_boxes(Base.Experimental.Contracts))
+    @test isempty(Test.detect_closure_boxes(Base.Experimental.Contracts._verifier_module()))
+    @test !isdefined(Base.Experimental.Contracts, :invoke_verified)
+    @test !isdefined(Base.Experimental.Contracts, Symbol("@spec"))
+    @test !isdefined(Base.Experimental.Contracts, Symbol("@snapshot"))
+    @test !isdefined(Base.Experimental.Contracts, Symbol("@assume"))
+    @test !isdefined(Base.Experimental.Contracts, Symbol("@contract_level"))
+    @test !isdefined(Base.Experimental.Contracts, :PreconditionError)
+    @test !isdefined(Base.Experimental.Contracts, :PostconditionError)
+    @test !isdefined(Base.Experimental.Contracts, :disjoint)
+    @test !isdefined(Base.Experimental.Contracts, :check_contract_cycles)
+
+    m_test = Module(:_ContractsUnitTestMod)
+    Core.eval(m_test, :(using Test, Base.Experimental.Contracts))
+    Core.eval(m_test, quote
+        # Plain Julia definitions + out-of-line `@contract`
+        clamped_add(x::Int, y::Int) = x + max(y, 0)
+        @contract clamped_add(x::Int, y::Int) begin
+            @requires x >= 0
+            @ensures r -> r >= x
+        end
+
+        function push_unique!(v::Vector{Int}, x::Int)
+            x in v || push!(v, x)
+            return v
+        end
+        @contract push_unique!(v::Vector{Int}, x::Int) begin
+            @ensures length(v) <= @old(length(v)) + 1
+            @ensures x in v
+        end
+
+        my_divrem(a::Int, b::Int) = (div(a, b), rem(a, b))
+        @contract my_divrem(a::Int, b::Int) begin
+            @requires b != 0
+            @ensures ((q, r),) -> q * b + r == a
+        end
+
+        # Bare multi-arg `(q, r) -> ...` is rejected with standard Julia destructuring hint
+        bare_err = try
+            Core.eval(@__MODULE__, quote
+                _bad_bare_tuple(a::Int, b::Int) = (a, b)
+                @contract _bad_bare_tuple(a::Int, b::Int) begin
+                    @ensures (q, r) -> q + r == a
+                end
+            end)
+            nothing
+        catch e
+            e
+        end
+        @test bare_err isa LoadError && bare_err.error isa ContractDefinitionError
+        @test occursin("((q, r),) ->", bare_err.error.msg)
+
+        # Clean `ClauseMeta.expr_str` (no LineNumberNode / `begin ... end` clutter, `@old(...)` preserved intact)
+        @test contract_of(which(clamped_add, (Int, Int))).ensures[1].expr_str == "r -> r >= x"
+        @test contract_of(which(my_divrem, (Int, Int))).ensures[1].expr_str == "((q, r),) -> q * b + r == a"
+        @test contract_of(which(push_unique!, (Vector{Int}, Int))).ensures[1].expr_str == "length(v) <= @old(length(v)) + 1"
+
+        # Predicate functions are stored directly on `ClauseMeta` (no symbol lookup)
+        @test contract_of(which(clamped_add, (Int, Int))).ensures[1].pred_fn isa Function
+
+        # Tail-call forwarder must not inherit callee contract
+        tail_callee(x::Int) = x + 1
+        @contract tail_callee(x::Int) @requires(x > 0)
+        tail_caller(x::Int) = tail_callee(x)
+        @test contract_of(which(tail_caller, (Int,))) === nothing
+
+        # Inherited contracts & `inherit=false` opt-out
+        abs_iface(x::Real) = abs(x)
+        @contract abs_iface(x::Real) begin
+            @ensures r -> r >= 0
+        end
+        abs_iface(x::Int) = x
+        abs_iface(x::Int32) = x
+        @contract inherit=false "signed passthrough" abs_iface(x::Int32) begin
+            @ensures r -> r == x
+        end
+        inh_int = inherited_contracts(which(abs_iface, (Int,)))
+        @test length(inh_int) == 1 && inh_int[1].first === which(abs_iface, (Real,))
+        meta_i32 = contract_of(which(abs_iface, (Int32,)))
+        @test meta_i32 !== nothing && !meta_i32.inherit && meta_i32.inherit_reason == "signed passthrough"
+        @test !meta_i32.is_axiom
+
+        # Callable struct with `where T`
+        struct _ScaledAdder{T}
+            offset::T
+        end
+        (s::_ScaledAdder{T})(x::T) where {T<:Integer} = x + s.offset
+        @contract (s::_ScaledAdder{T})(x::T) where {T<:Integer} begin
+            @requires x >= zero(T) && s.offset >= zero(T)
+            @ensures r -> r >= s.offset
+        end
+        @test contract_of(which(_ScaledAdder(10), (Int,))).has_self_param
+        @test _ScaledAdder(10)(5) == 15
+
+        # Own-only `@axiom` (dies on method redefinition)
+        raw_abs(x::Int) = x < 0 ? -x : x
+        @axiom raw_abs(x::Int) begin
+            @requires x > typemin(Int)
+            @ensures r -> r >= 0
+        end
+        ax_meta = contract_of(which(raw_abs, (Int,)))
+        @test ax_meta !== nothing && ax_meta.is_axiom
+        Core.eval(@__MODULE__, :(raw_abs(x::Int) = abs(x)))
+        @test contract_of(which(raw_abs, (Int,))) === nothing
+
+        # `@contract` survives method redefinition and re-verifies against the new body!
+        redef_clamp(x::Int, lo::Int, hi::Int) = x < lo ? lo : (x > hi ? hi : x)
+        @contract redef_clamp(x::Int, lo::Int, hi::Int) begin
+            @requires lo <= hi
+            @ensures r -> lo <= r <= hi
+        end
+        @test_verified redef_clamp(Int, Int, Int)
+        Core.eval(@__MODULE__, :(redef_clamp(x::Int, lo::Int, hi::Int) = x))
+        @test contract_of(which(redef_clamp, (Int, Int, Int))) !== nothing
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(redef_clamp, (Int, Int, Int)).obligations)
+
+        # Exact-signature, kwarg, Revise same-file redefinition, and cross-module duplicate guards
+        plain_real(x::Real) = x
+        @test_throws ContractDefinitionError Core.eval(@__MODULE__, quote
+            @contract plain_real(x::Int) begin
+                @requires x >= 0
+            end
+        end)
+        @test_throws LoadError Core.eval(@__MODULE__, quote
+            @contract plain_real(x::Real; k::Int=1) begin
+                @requires x >= 0
+            end
+        end)
+        # Same `(mod, file)` redefinition succeeds for Revise even when line shifts
+        @test Core.eval(@__MODULE__, quote
+            @contract clamped_add(x::Int, y::Int) begin
+                @requires x >= 0
+                @ensures r -> r >= x
+            end
+        end) === which(clamped_add, (Int, Int))
+        # Conflicting `@axiom` on an already `@contract`-ed method is rejected
+        @test_throws ContractDefinitionError Core.eval(@__MODULE__, quote
+            @axiom clamped_add(x::Int, y::Int) begin
+                @requires x >= 0
+            end
+        end)
+
+        # Motivating verified kernels (plain Julia functions + out-of-line `@contract`)
+        function perm_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int})
+            for i in eachindex(y, perm)
+                @inbounds y[i] = x[perm[i]]
+            end
+            return y
+        end
+        @contract perm_gather!(y::Vector{Float64}, x::Vector{Float64}, perm::Vector{Int}) begin
+            @requires checkbounds(Bool, x, perm)
+            @ensures length(y) == @old(length(y))
+        end
+
+        function perm_gather_int_alias!(y::Vector{Int}, x::Vector{Int}, perm::Vector{Int})
+            for i in eachindex(y, perm)
+                @inbounds y[i] = x[perm[i]]
+            end
+            return y
+        end
+        @contract perm_gather_int_alias!(y::Vector{Int}, x::Vector{Int}, perm::Vector{Int}) begin
+            @requires checkbounds(Bool, x, perm)
+        end
+
+        function perm_gather_int_noalias!(y::Vector{Int}, x::Vector{Int}, perm::Vector{Int})
+            for i in eachindex(y, perm)
+                @inbounds y[i] = x[perm[i]]
+            end
+            return y
+        end
+        @contract perm_gather_int_noalias!(y::Vector{Int}, x::Vector{Int}, perm::Vector{Int}) begin
+            @requires checkbounds(Bool, x, perm) && !Base.mightalias(y, perm)
+        end
+
+        function slice_sum(A::Vector{Float64}, ifirst::Int, ilast::Int)
+            s = @inbounds A[ifirst]
+            for i in ifirst:ilast
+                s += @inbounds A[i]
+            end
+            return s
+        end
+        @contract slice_sum(A::Vector{Float64}, ifirst::Int, ilast::Int) begin
+            @requires 1 <= ifirst && ifirst <= ilast && ilast <= length(A)
+        end
+
+        function csc_col_dot(nzval::Vector{Float64}, rowval::Vector{Int}, x::Vector{Float64}, c1::Int, c2::Int)
+            acc = 0.0
+            for k in c1:c2
+                @inbounds acc += nzval[k] * x[rowval[k]]
+            end
+            return acc
+        end
+        @contract csc_col_dot(nzval::Vector{Float64}, rowval::Vector{Int}, x::Vector{Float64}, c1::Int, c2::Int) begin
+            @requires checkbounds(Bool, x, rowval) && 1 <= c1 && c2 <= length(rowval) && length(rowval) <= length(nzval)
+        end
+
+        function clamped_get(v::Vector{Float64}, i::Int)
+            j = i < 1 ? 1 : (i > length(v) ? length(v) : i)
+            return @inbounds v[j]
+        end
+        @contract clamped_get(v::Vector{Float64}, i::Int) begin
+            @requires 1 <= length(v)
+        end
+
+        rep_pg = @test_verified perm_gather!(Vector{Float64}, Vector{Float64}, Vector{Int})
+        @test contract_of(which(perm_gather!, (Vector{Float64}, Vector{Float64}, Vector{Int}))).ensures[1].expr_str == "length(y) == @old(length(y))"
+        @test any(o -> o.kind === :ensures && o.status === :proved, rep_pg.obligations)
+        @test_verified perm_gather_int_noalias!(Vector{Int}, Vector{Int}, Vector{Int})
+        @test_verified slice_sum(Vector{Float64}, Int, Int)
+        @test_verified csc_col_dot(Vector{Float64}, Vector{Int}, Vector{Float64}, Int, Int)
+        @test csc_col_dot([2.0, 3.0], [1, 2], [10.0, 20.0], 1, 2) == 80.0
+        @test csc_col_dot([2.0, 3.0], [1, 2], [10.0, 20.0], 3, 2) == 0.0
+        @test_verified clamped_get(Vector{Float64}, Int)
+
+        # Static `@old(length(y))` MUST fail when `y` is resized via `push!`
+        bad_old_len_push!(y::Vector{Float64}) = (push!(y, 1.0); y)
+        @contract bad_old_len_push!(y::Vector{Float64}) begin
+            @ensures length(y) == @old(length(y))
+        end
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(bad_old_len_push!, (Vector{Float64},)).obligations)
+
+        # Bottom-up modular verification (no inlining!)
+        m_clamp(x::Int, lo::Int, hi::Int) = x < lo ? lo : (x > hi ? hi : x)
+        @contract m_clamp(x::Int, lo::Int, hi::Int) begin
+            @requires lo <= hi
+            @ensures r -> lo <= r <= hi
+        end
+        m_broken_clamp(x::Int, lo::Int, hi::Int) = x
+        @contract m_broken_clamp(x::Int, lo::Int, hi::Int) begin
+            @requires lo <= hi
+            @ensures r -> lo <= r <= hi
+        end
+        @noinline function m_bin(x::Int, lo::Int, hi::Int, nbins::Int)
+            c = x < lo ? lo : (x > hi ? hi : x)
+            idx = div((c - lo) * nbins, hi - lo + 1) + 1
+            return idx < 1 ? 1 : (idx > nbins ? nbins : idx)
+        end
+        @contract m_bin(x::Int, lo::Int, hi::Int, nbins::Int) begin
+            @requires lo < hi && nbins >= 1
+            @ensures b -> 1 <= b <= nbins
+        end
+        function m_hist!(counts::Vector{Int}, data::Vector{Int}, lo::Int, hi::Int)
+            for x in data
+                b = m_bin(x, lo, hi, length(counts))
+                @inbounds counts[b] += 1
+            end
+            return counts
+        end
+        @contract m_hist!(counts::Vector{Int}, data::Vector{Int}, lo::Int, hi::Int) begin
+            @requires lo < hi && !isempty(counts)
+        end
+        m_bad_caller(x::Int, lo::Int, hi::Int, nbins::Int) = m_bin(x, lo, hi, nbins)
+
+        @test_verified m_clamp(Int, Int, Int)
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(m_broken_clamp, (Int, Int, Int)).obligations)
+        @test_verified m_bin(Int, Int, Int, Int)
+        @test_verified m_hist!(Vector{Int}, Vector{Int}, Int, Int)
+        @test any(o -> o.kind === :callee_requires && o.status === :failed, verify(m_bad_caller, (Int, Int, Int, Int)).obligations)
+
+        # Fail-closed `@test_verified`: always rejects `:unknown` `:ensures` (no skip escape hatch)
+        my_isqrt(n::Int) = isqrt(n)
+        @contract my_isqrt(n::Int) begin
+            @requires n >= 0
+            @ensures r -> r * r <= n && (r + 1) * (r + 1) > n
+        end
+        rep_isqrt = verify(my_isqrt, (Int,))
+        @test any(o -> o.kind === :ensures && o.status === :unknown, rep_isqrt.obligations)
+        @test_throws ErrorException @test_verified my_isqrt(Int)
+
+        # RCJulia conformance is enforced on `@ensures` as well as `@requires`
+        const _IMPURE_ENS_CTR = Ref(0)
+        impure_ens_fn(x::Int) = x + 1
+        @contract impure_ens_fn(x::Int) @ensures(r -> (_IMPURE_ENS_CTR[] += 1; r > x))
+        rep_impure_ens = verify(impure_ens_fn, (Int,))
+        @test !rep_impure_ens.rcjulia_ok
+        @test any(o -> o.kind === :rcjulia && o.status === :failed, rep_impure_ens.obligations)
+        @test_throws ErrorException @test_verified impure_ens_fn(Int)
+
+        # `check_rcjulia` rejects `:invoke` non-termination even alongside `checkbounds(Bool, ...)`
+        @noinline function s_nonterm_invoked(x::Vector{Float64})
+            i = 1
+            while i > 0
+                i += 1
+            end
+            return i == 0
+        end
+        s_rcjulia_invoke_bypass(x::Vector{Float64}, perm::Vector{Int}) = length(x)
+        @contract s_rcjulia_invoke_bypass(x::Vector{Float64}, perm::Vector{Int}) begin
+            @requires checkbounds(Bool, x, perm) && s_nonterm_invoked(x)
+        end
+        rep_rc = verify(s_rcjulia_invoke_bypass, (Vector{Float64}, Vector{Int}))
+        @test !rep_rc.rcjulia_ok
+        @test any(o -> o.kind === :rcjulia && o.status === :failed, rep_rc.obligations)
+        @test !check_rcjulia((x, p) -> checkbounds(Bool, x, p) && s_nonterm_invoked(x), (Vector{Float64}, Vector{Int})).ok
+        @test check_rcjulia((x, p) -> checkbounds(Bool, x, p), (Vector{Float64}, Vector{Int})).ok
+
+        # Aliasing provenance on same-type Int gather without !mightalias
+        rep_alias = verify(perm_gather_int_alias!, (Vector{Int}, Vector{Int}, Vector{Int}))
+        @test count(o -> o.status === :proved, rep_alias.obligations) == 2
+        @test count(o -> o.status === :needs_precondition, rep_alias.obligations) == 1
+
+        # Soundness: NEVER ingest callee `@ensures` when callee `@requires` unproved, `@ensures` fails, or callee `verify` unclean!
+        @noinline m_req_gated_callee(x::Int, n::Int) = x <= n ? x : n
+        @contract m_req_gated_callee(x::Int, n::Int) begin
+            @requires x > 0 && n >= 1
+            @ensures r -> 1 <= r <= n
+        end
+        function m_unproved_req_caller(v::Vector{Int}, x::Int)
+            k = m_req_gated_callee(x, length(v))
+            return @inbounds v[k]
+        end
+        @contract m_unproved_req_caller(v::Vector{Int}, x::Int) @requires(!isempty(v))
+        rep_unproved_req = verify(m_unproved_req_caller, (Vector{Int}, Int))
+        @test any(o -> o.kind === :callee_requires && o.status === :failed, rep_unproved_req.obligations)
+        @test !any(o -> o.kind === :boundscheck && o.status === :proved, rep_unproved_req.obligations)
+
+        @noinline m_lying_bin(x::Int, nbins::Int) = x
+        @contract m_lying_bin(x::Int, nbins::Int) begin
+            @requires nbins >= 1
+            @ensures b -> 1 <= b <= nbins
+        end
+        function m_caller_of_lying(counts::Vector{Int}, x::Int)
+            b = m_lying_bin(x, length(counts))
+            return @inbounds counts[b]
+        end
+        @contract m_caller_of_lying(counts::Vector{Int}, x::Int) @requires(!isempty(counts))
+        @test !any(o -> o.kind === :boundscheck && o.status === :proved, verify(m_caller_of_lying, (Vector{Int}, Int)).obligations)
+
+        @noinline function m_unclean_callee(v::Vector{Int}, n::Int)
+            x = @inbounds v[1]
+            return x < 1 ? 1 : (x > n ? n : x)
+        end
+        @contract m_unclean_callee(v::Vector{Int}, n::Int) begin
+            @requires n >= 1
+            @ensures r -> 1 <= r <= n
+        end
+        function m_caller_of_unclean(v::Vector{Int}, w::Vector{Int})
+            k = m_unclean_callee(v, length(w))
+            return @inbounds w[k]
+        end
+        @contract m_caller_of_unclean(v::Vector{Int}, w::Vector{Int}) @requires(!isempty(w))
+        @test !any(o -> o.kind === :boundscheck && o.status === :proved, verify(m_caller_of_unclean, (Vector{Int}, Vector{Int})).obligations)
+
+        @noinline function m_skipped_bc_callee(m::Memory{Int}, n::Int)
+            x = @inbounds memoryref(m, 1)[]
+            return x < 1 ? 1 : (x > n ? n : x)
+        end
+        @contract m_skipped_bc_callee(m::Memory{Int}, n::Int) begin
+            @requires n >= 1
+            @ensures r -> 1 <= r <= n
+        end
+        function m_caller_of_skipped_bc(m::Memory{Int}, w::Vector{Int})
+            k = m_skipped_bc_callee(m, length(w))
+            return @inbounds w[k]
+        end
+        @contract m_caller_of_skipped_bc(m::Memory{Int}, w::Vector{Int}) @requires(!isempty(w))
+        @test !any(o -> o.kind === :boundscheck && o.status === :proved, verify(m_caller_of_skipped_bc, (Memory{Int}, Vector{Int})).obligations)
+
+        # Soundness regression functions (MUST NOT be :proved!)
+        function s_setfield_resize(x::Vector{Int})
+            n = length(x)
+            n >= 1 || return 0
+            setfield!(x, :size, (0,))
+            return @inbounds x[n]
+        end
+        function s_cond_checkbounds(flag::Bool, x::Vector{Float64}, p::Vector{Int})
+            flag && checkbounds(x, p)
+            s = 0.0
+            for i in eachindex(p)
+                s += @inbounds x[p[i]]
+            end
+            return s
+        end
+        function s_while_true_empty(x::Vector{Int})
+            n = length(x)
+            i = 1; s = 0
+            while true
+                s += @inbounds x[i]
+                i == n && break
+                i += 1
+            end
+            return s
+        end
+        function s_exit_leak(x::Vector{Int})
+            n = length(x)
+            i = 1
+            while i <= n
+                i += 1
+            end
+            return @inbounds x[i]
+        end
+        function s_disj_requires(flag::Bool, x::Vector{Float64}, p::Vector{Int})
+            s = 0.0
+            for i in eachindex(p)
+                s += @inbounds x[p[i]]
+            end
+            return s
+        end
+        @contract s_disj_requires(flag::Bool, x::Vector{Float64}, p::Vector{Int}) @requires(flag || checkbounds(Bool, x, p))
+        function s_vec_alias(A::Vector{Float64}, P::Matrix{Int})
+            q = vec(P)
+            q[1] = 10^9
+            return (@inbounds A[P[1]]), q
+        end
+        @contract s_vec_alias(A::Vector{Float64}, P::Matrix{Int}) @requires(checkbounds(Bool, A, P))
+        function s_nested_loop_pop(v::Vector{Int}, w::Vector{Int}, n::Int)
+            i = 1; s = 0
+            for _ in 1:n
+                i <= length(w) && (s += @inbounds w[i])
+                if length(v) >= 1
+                    while !isempty(v); pop!(v); end
+                    i = length(v)
+                end
+            end
+            return s
+        end
+        function s_irreducible_cfg(v::Vector{Int}, c::Bool, n::Int)
+            i = 1; k = 0; s = 0
+            c && @goto b
+            @label a
+            k += 1
+            @label b
+            length(v) >= 1 || return s
+            s += @inbounds v[i]
+            i = 0
+            k < n && @goto a
+            return s
+        end
+        function s_narrow_int32(v::Vector{Int}, i::Int32)
+            (Int32(1) <= i && i <= Int32(2_000_000_000)) || return 0
+            j = i + i
+            k = j < Int32(0) ? 0 : 1
+            return length(v) >= 1 ? (@inbounds v[k]) : 0
+        end
+        s_memref_skip(m::Memory{Int}, i::Int) = @inbounds memoryref(m, i)[]
+        struct _ClearIdx end
+        @noinline Base.setindex!(v::Vector{Int}, x::Int, ::_ClearIdx) = (empty!(v); x)
+        s_custom_setindex(v::Vector{Int}) = length(v) >= 1 ? (v[_ClearIdx()] = 0; @inbounds v[1]) : 0
+        s_float_nan_pred(v::Vector{Int}, i::Int, x::Float64) = @inbounds v[i]
+        @contract s_float_nan_pred(v::Vector{Int}, i::Int, x::Float64) @requires(i >= 1 && !(x < i) && !(length(v) < x))
+
+        # Soundness traps for constant-offset overflow, `push!` aliasing, and broken 2-var loops
+        s_off_ovf_req(v::Vector{Int}, hi::Int, lo::Int) = @inbounds v[lo]
+        @contract s_off_ovf_req(v::Vector{Int}, hi::Int, lo::Int) begin
+            @requires hi >= 0 && hi + 1 <= lo && lo <= length(v)
+        end
+        s_off_ovf_ens(lo::Int, hi::Int) = lo
+        @contract s_off_ovf_ens(lo::Int, hi::Int) begin
+            @requires lo <= hi
+            @ensures r -> r <= hi + 1
+        end
+        function s_push_alias_elem!(x::Vector{Int}, y::Vector{Int}, perm::Vector{Int})
+            push!(y, 10^9)
+            return length(perm) >= 1 ? (@inbounds x[perm[1]]) : 0
+        end
+        @contract s_push_alias_elem!(x::Vector{Int}, y::Vector{Int}, perm::Vector{Int}) begin
+            @requires checkbounds(Bool, x, perm)
+        end
+        function s_bad_reverse_step!(v::Vector{Float64}, s::Int, n::Int)
+            if s < n
+                (1 <= s <= length(v)) || throw(BoundsError(v, s))
+                (1 <= n <= length(v)) || throw(BoundsError(v, n))
+                r = n
+                @inbounds for i in s:Base.midpoint(s, n - 1)
+                    v[i], v[r] = v[r], v[i]
+                    r -= 2
+                end
+            end
+            return v
+        end
+        function s_bad_filter_step!(a::Vector{Int})
+            j = 1
+            for x in a
+                @inbounds a[j] = x
+                j += 2
+            end
+            return a
+        end
+
+        @test all(s -> s.status !== :proved, audit_inbounds(s_setfield_resize, (Vector{Int},)).obligations)
+        @test count(s -> s.status === :proved, audit_inbounds(s_cond_checkbounds, (Bool, Vector{Float64}, Vector{Int})).obligations) <= 1
+        @test all(s -> s.status !== :proved, audit_inbounds(s_while_true_empty, (Vector{Int},)).obligations)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_exit_leak, (Vector{Int},)).obligations)
+        @test count(s -> s.status === :proved, audit_inbounds(s_disj_requires, (Bool, Vector{Float64}, Vector{Int})).obligations) <= 1
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(s_vec_alias, (Vector{Float64}, Matrix{Int})).obligations)
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(s_nested_loop_pop, (Vector{Int}, Vector{Int}, Int)).obligations)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_irreducible_cfg, (Vector{Int}, Bool, Int)).obligations)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_narrow_int32, (Vector{Int}, Int32)).obligations)
+        @test_throws ErrorException @test_verified s_memref_skip(Memory{Int}, Int)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_custom_setindex, (Vector{Int},)).obligations)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_float_nan_pred, (Vector{Int}, Int, Float64)).obligations)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_off_ovf_req, (Vector{Int}, Int, Int)).obligations)
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(s_off_ovf_ens, (Int, Int)).obligations)
+        rep_pae = audit_inbounds(s_push_alias_elem!, (Vector{Int}, Vector{Int}, Vector{Int}))
+        @test length(rep_pae.obligations) == 2 && count(s -> s.status === :proved, rep_pae.obligations) == 1 && any(s -> s.status === :needs_precondition, rep_pae.obligations)
+        @test any(s -> s.status !== :proved, audit_inbounds(s_bad_reverse_step!, (Vector{Float64}, Int, Int)).obligations)
+        @test any(s -> s.status !== :proved, audit_inbounds(s_bad_filter_step!, (Vector{Int},)).obligations)
+
+        # Constant-offset `@requires`/`@ensures` & `Base.push!` length effect
+        function offset_range_get(v::Vector{Int}, lo::Int, hi::Int)
+            lo <= hi && return @inbounds v[lo]
+            return 0
+        end
+        @contract offset_range_get(v::Vector{Int}, lo::Int, hi::Int) begin
+            @requires 1 <= lo && hi <= length(v) && lo <= hi + 1
+        end
+        @test_verified offset_range_get(Vector{Int}, Int, Int)
+
+        push_and_get_last!(v::Vector{Int}, x::Int) = (push!(v, x); @inbounds v[length(v)])
+        @contract push_and_get_last!(v::Vector{Int}, x::Int) begin
+            @ensures length(v) == @old(length(v)) + 1
+        end
+        @test contract_of(which(push_and_get_last!, (Vector{Int}, Int))).ensures[1].expr_str == "length(v) == @old(length(v)) + 1"
+        @test_verified push_and_get_last!(Vector{Int}, Int)
+
+        # Real Base & Compiler Phase 0 @inbounds auditing and contract verification
+        @test all(s -> s.status === :proved, audit_inbounds(Base.map!, (typeof(sin), Vector{Float64}, Vector{Float64})).obligations)
+        @test all(s -> s.status === :proved, audit_inbounds(Base.invperm, (Vector{Int},)).obligations)
+        @test all(s -> s.status === :proved, audit_inbounds(Base.sum, (Vector{Float64},)).obligations)
+        @test all(s -> s.status === :proved, audit_inbounds(Base.minimum, (Vector{Float64},)).obligations)
+        @test all(s -> s.status === :proved, audit_inbounds(Base.maximum, (Vector{Float64},)).obligations)
+        @test all(s -> s.status === :proved, audit_inbounds(Base.extrema, (Vector{Int},)).obligations)
+        rep_flt = audit_inbounds(Base.filter!, (typeof(isodd), Vector{Int}))
+        @test !isempty(rep_flt.obligations) && all(s -> s.status === :proved, rep_flt.obligations)
+        rep_rev = audit_inbounds(Base.reverse!, (Vector{Float64}, Int, Int))
+        @test length(rep_rev.obligations) == 4 && all(s -> s.status === :proved, rep_rev.obligations)
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(Base.mapreduce_impl, (typeof(identity), typeof(Base.add_sum), Vector{Float64}, Int, Int, Int)).obligations)
+
+        @contract Base.searchsortedfirst(v::AbstractVector, x, lo::T, hi::T, o::Base.Order.Ordering) where T<:Integer begin
+            @requires 1 <= lo && hi <= length(v) && lo <= hi + 1
+            @ensures r -> lo <= r && r <= hi + 1
+        end
+        rep_bsf = @test_verified Base.searchsortedfirst(Vector{Int}, Int, Int, Int, Base.Order.ForwardOrdering)
+        @test any(o -> o.kind === :ensures && o.status === :proved, rep_bsf.obligations)
+
+        CC_active = parentmodule(Base.Experimental.Contracts._verifier_module())
+        @contract CC_active.searchsortedfirst(v::AbstractVector, x, lo::T, hi::T, o::Base.Order.Ordering) where T<:Integer begin
+            @requires 1 <= lo && hi <= length(v) && lo <= hi + 1
+            @ensures r -> lo <= r && r <= hi + 1
+        end
+        rep_csf = @test_verified CC_active.searchsortedfirst(Vector{Int}, Int, Int, Int, Base.Order.ForwardOrdering)
+        @test any(o -> o.kind === :ensures && o.status === :proved, rep_csf.obligations)
+
+        @contract CC_active.heappush!(xs::Vector, x, o::Base.Order.Ordering) begin
+            @ensures length(xs) == @old(length(xs)) + 1
+        end
+        rep_hp = @test_verified CC_active.heappush!(Vector{Int}, Int, Base.Order.ForwardOrdering)
+        @test count(o -> o.kind === :boundscheck && o.status === :proved, rep_hp.obligations) == 4
+        @test any(o -> o.kind === :ensures && o.status === :proved, rep_hp.obligations)
+
+        # Round-3 Claude soundness regressions (all 6 MUST NOT be :proved!)
+        function s_oob_dim(A::Matrix{Int}, v::Vector{Int})
+            n = size(A, 1) + 2
+            n <= length(v) || return 0
+            return @inbounds v[n]
+        end
+        function s_oob_negmin(v::Vector{Int}, x::Int)
+            x >= 1 || return 0
+            y = x + typemin(Int)
+            y <= length(v) || return 0
+            return @inbounds v[x]
+        end
+        function s_oob_partial_loop(v::Vector{Int}, n::Int, c::Bool, k::Int)
+            n <= length(v) || return 0
+            s = 0; i = 0
+            if c
+                n >= 1 || return 0
+                x = n
+            else
+                x = nothing
+            end
+            while i < k
+                s += @inbounds v[n]
+                i += 1
+            end
+            return x === nothing ? s : s + x
+        end
+        function s_oob_undef_merge(v::Vector{Int}, n::Int, c::Int)
+            n <= length(v) || return 0
+            if c == 1
+                n >= 1 || return 0
+                x = 1
+            elseif c == 2
+                n >= 1 || return 0
+                x = n
+            end
+            s = @inbounds v[n]
+            return (c == 1 || c == 2) ? s + x : s
+        end
+        function s_stale_checkbounds(v::Vector{Int}, i::Int)
+            b = checkbounds(Bool, v, i)
+            empty!(v)
+            return b ? (@inbounds v[i]) : 0
+        end
+        function s_stale_checkbounds_phi(v::Vector{Int}, i::Int, flag::Bool)
+            b = flag && checkbounds(Bool, v, i)
+            empty!(v)
+            return b ? (@inbounds v[i]) : 0
+        end
+
+        @test all(s -> s.status !== :proved, audit_inbounds(s_oob_dim, (Matrix{Int}, Vector{Int})).obligations)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_oob_negmin, (Vector{Int}, Int)).obligations)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_oob_partial_loop, (Vector{Int}, Int, Bool, Int)).obligations)
+        @test all(s -> s.status !== :proved, audit_inbounds(s_oob_undef_merge, (Vector{Int}, Int, Int)).obligations)
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(s_stale_checkbounds, (Vector{Int}, Int)).obligations)
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(s_stale_checkbounds_phi, (Vector{Int}, Int, Bool)).obligations)
+
+        # Z3 SMT capabilities: nonlinear divrem, LIFO push!/pop!, @modifies framing & concrete counterexamples
+        z_divrem(a::Int, b::Int) = (div(a, b), rem(a, b))
+        @contract z_divrem(a::Int, b::Int) begin
+            @requires b != 0 && !(a == typemin(Int) && b == -1)
+            @ensures ((q, r),) -> q * b + r == a
+        end
+        @test_verified z_divrem(Int, Int)
+
+        function z_push_pop_lifo!(v::Vector{Int}, x::Int)
+            push!(v, x)
+            return pop!(v)
+        end
+        @contract z_push_pop_lifo!(v::Vector{Int}, x::Int) begin
+            @modifies v
+            @ensures r -> r == x && length(v) == @old(length(v))
+        end
+        @test_verified z_push_pop_lifo!(Vector{Int}, Int)
+
+        z_copy_first!(dst::Vector{Int}, src::Vector{Int}) = (dst[1] = src[1]; dst)
+        @contract z_copy_first!(dst::Vector{Int}, src::Vector{Int}) begin
+            @requires !isempty(dst) && !isempty(src) && !Base.mightalias(dst, src)
+            @modifies dst
+            @ensures length(dst) == @old(length(dst))
+        end
+        @test_verified z_copy_first!(Vector{Int}, Vector{Int})
+
+        z_copy_first_bad!(dst::Vector{Int}, src::Vector{Int}) = (dst[1] = src[1]; dst)
+        @contract z_copy_first_bad!(dst::Vector{Int}, src::Vector{Int}) begin
+            @requires !isempty(dst) && !isempty(src)
+            @modifies dst
+        end
+        rep_mod_bad = verify(z_copy_first_bad!, (Vector{Int}, Vector{Int}))
+        @test any(o -> o.kind === :modifies && o.status === :failed && any(p -> occursin("counterexample:", p), o.provenance), rep_mod_bad.obligations)
+
+        # Concrete Z3 counterexample & aliasing suggestion on perm_gather_int_alias!
+        @test any(o -> o.status === :needs_precondition && occursin("!Base.mightalias", o.suggestion) &&
+                       any(p -> occursin("counterexample:", p), o.provenance), rep_alias.obligations)
+
+        # Z3 soundness audit regressions (all MUST fail-closed / never falsely `:proved`, zero crashes)
+        function z_oob_alloc(v::Vector{Int}, n::Int, flag::Bool)
+            flag && return length(Memory{Int}(undef, n))
+            n < length(v) || return 0
+            return @inbounds v[n + 1]
+        end
+        function z_oob_order(v::Vector{Int}, i::Int, c1::Bool, c2::Bool)
+            isempty(v) && return 0
+            k = 1
+            if c1
+                c2 && @goto R
+            else
+                @goto R
+            end
+            @label J
+            return @inbounds v[k]
+            @label R
+            k = i
+            @goto J
+        end
+        function z_oob_irred(v::Vector{Int}, i::Int, c::Bool, n::Int)
+            k = 0; s = 0
+            c || @goto b
+            @label a
+            if !c
+                s += @inbounds v[i]
+            end
+            @label b
+            k += 1
+            k < n && @goto a
+            return s
+        end
+        function z_oob_entry_loop(v::Vector{Int})
+            while true
+                x = @inbounds v[1]
+                pop!(v)
+                x == 0 && return x
+            end
+        end
+        @contract z_oob_entry_loop(v::Vector{Int}) @requires(!isempty(v))
+        function z_oob_houdini(v::Vector{Int}, n::Int, steps::Int)
+            isempty(v) && return 0
+            a = b = c = d = e = f = g = h = k = 1
+            i = 0
+            while i < steps
+                k = h; h = g; g = f; f = e; e = d; d = c; c = b; b = a; a = n
+                i += 1
+            end
+            return @inbounds v[k]
+        end
+        function z_oob_latest(v::Vector{Int})
+            n = length(v)
+            n >= 1 || return 0
+            Base.invokelatest(empty!, v)
+            return @inbounds v[n]
+        end
+        function z_oob_store(v::Vector{Int}, w::Vector{Int})
+            (isempty(v) || isempty(w)) && return 0
+            v[1] = 1
+            GC.@preserve v unsafe_store!(pointer(v), 10^9)
+            return @inbounds w[v[1]]
+        end
+        z_oob_capacity(v::Vector{Int}) = (n = length(v.ref.mem); n >= 1 ? (@inbounds v[n]) : 0)
+        z_oob_dead(v::Vector{Int}, i::Int) = length(v.ref.mem) == length(v) ? 0 : (@inbounds v[i])
+        function z_oob_overlap(a::Vector{Int}, b::Vector{Int}, w::Vector{Int})
+            (length(a) >= 1 && length(b) >= 2 && length(w) >= 1) || return 0
+            b[2] = 1
+            a[1] = 10^9
+            return @inbounds w[b[2]]
+        end
+        function z_oob_phi_dims(A::Matrix{Int}, B::Matrix{Int}, c::Bool, w::Vector{Int})
+            (length(A) <= length(w) && length(B) <= length(w)) || return 0
+            M = c ? A : B
+            n = size(M, 1)
+            return n >= 1 ? (@inbounds w[n]) : 0
+        end
+        function z_oob_stale_dims(A::Matrix{Int}, w::Vector{Float64})
+            1 <= size(A, 1) <= length(w) || return 0.0
+            setfield!(A, :size, (length(A), 1))
+            return @inbounds w[size(A, 1)]
+        end
+        z_rawget(a::Vector{Int}, i::Int) = Core.memoryrefget(Core.memoryrefnew(a.ref, i, false), :not_atomic, false)
+        @noinline z_chk(w::Vector{Int}, j::Int) = (checkbounds(w, j); nothing)
+        Base.@propagate_inbounds function z_get2(v::Vector{Int}, w::Vector{Int}, i::Int, j::Int)
+            @boundscheck begin
+                checkbounds(v, i)
+                z_chk(w, j)
+            end
+            return z_rawget(v, i) + z_rawget(w, j)
+        end
+        z_oob_region(v::Vector{Int}, w::Vector{Int}, j::Int) = isempty(v) ? 0 : @inbounds z_get2(v, w, 1, j)
+        mutable struct _ZBox; a::Vector{Int}; end
+        @noinline z_poke!(b::_ZBox) = (b.a[1] = 10^9; nothing)
+        @contract z_poke!(b::_ZBox) @modifies(b)
+        function z_oob_box(v::Vector{Int}, b::_ZBox, w::Vector{Int})
+            (isempty(v) || isempty(w)) && return 0
+            v[1] = 1
+            z_poke!(b)
+            return @inbounds w[v[1]]
+        end
+        z_sneaky!(b::_ZBox, out::Vector{Float64}) = (b.a[1] = 0; nothing)
+        @contract z_sneaky!(b::_ZBox, out::Vector{Float64}) @modifies(out)
+        @noinline z_pick(@nospecialize(x)) = Base.inferencebarrier(0)::Int
+        @contract z_pick(x) @ensures(r -> r == 1)
+        z_pick(x::Int) = 1
+        z_oob_invoke(v::Vector{Int}, x::Int) = isempty(v) ? 0 : @inbounds v[invoke(z_pick, Tuple{Any}, x)]
+        z_half(x::Int) = 1
+        z_half(x::Real) = -1
+        @contract z_half(x::Real) @ensures(r -> r == 1)
+        @noinline z_pos(x::Int) = x
+        @contract z_pos(x::Int) begin
+            @requires x > 0
+            @ensures r -> r > 0
+        end
+        z_oob_pred(v::Vector{Int}, x::Int) = (isempty(v) || x > 1) ? 0 : @inbounds v[x]
+        @contract z_oob_pred(v::Vector{Int}, x::Int) @requires(z_pos(x) == x)
+        z_clobber!(v::Vector{Int}) = (isempty(v) || (v[1] = 42); nothing)
+        @contract z_clobber!(v::Vector{Int}) @ensures((isempty(v) ? 0 : v[1]) == @old(isempty(v) ? 0 : v[1]))
+        z_lshr_width(a::Int8, n::UInt8) = (a >>> n) == ((Int64(a) >>> n) % Int8)
+        @contract z_lshr_width(a::Int8, n::UInt8) @ensures(r -> r)
+        z_same_mem(n::Int) = Memory{Int}(undef, n) === Memory{Int}(undef, n)
+        @contract z_same_mem(n::Int) @ensures(r -> !r)
+        z_ptr_is_one(v::Vector{Int}) = UInt(v.ref.ptr_or_offset)
+        @contract z_ptr_is_one(v::Vector{Int}) @ensures(r -> r == UInt(1))
+        function z_try_catch(v::Vector{Int}, i::Int)
+            try
+                throw(ArgumentError("boom"))
+            catch
+                return @inbounds v[i]
+            end
+        end
+
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_alloc, (Vector{Int}, Int, Bool)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_order, (Vector{Int}, Int, Bool, Bool)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_irred, (Vector{Int}, Int, Bool, Int)).obligations)
+        @test any(o -> o.status !== :proved, verify(z_oob_entry_loop, (Vector{Int},)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_houdini, (Vector{Int}, Int, Int)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_latest, (Vector{Int},)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_store, (Vector{Int}, Vector{Int})).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_capacity, (Vector{Int},)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_dead, (Vector{Int}, Int)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_overlap, (Vector{Int}, Vector{Int}, Vector{Int})).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_phi_dims, (Matrix{Int}, Matrix{Int}, Bool, Vector{Int})).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_stale_dims, (Matrix{Int}, Vector{Float64})).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_region, (Vector{Int}, Vector{Int}, Int)).obligations)
+        @test any(o -> o.status !== :proved, verify(z_oob_box, (Vector{Int}, _ZBox, Vector{Int})).obligations)
+        @test any(o -> o.kind === :modifies && o.status === :failed, verify(z_sneaky!, (_ZBox, Vector{Float64})).obligations)
+        @test any(o -> o.status !== :proved, verify(z_oob_invoke, (Vector{Int}, Int)).obligations)
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(z_half, (Real,)).obligations)
+        @test any(o -> o.status !== :proved, verify(z_oob_pred, (Vector{Int}, Int)).obligations)
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(z_clobber!, (Vector{Int},)).obligations)
+        @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_lshr_width, (Int8, UInt8)).obligations)
+        @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_same_mem, (Int,)).obligations)
+        @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_ptr_is_one, (Vector{Int},)).obligations)
+        @test any(o -> o.status === :unknown, audit_inbounds(z_try_catch, (Vector{Int}, Int)).obligations)
+        # Callable struct `verify(_ScaledAdder(10), (Int,))` must not crash
+        @test verify(_ScaledAdder(10), (Int,)).func_name === :_ScaledAdder
+
+        # Unsigned integer type-domain bounds & non-negative counterexamples
+        u32_nonneg(x::UInt32) = x >= 0
+        @contract u32_nonneg(x::UInt32) @ensures(r -> r)
+        @test_verified u32_nonneg(UInt32)
+
+        u32_has_flag(curr::UInt32, flag::UInt32) = (curr & flag) != UInt32(0)
+        @contract u32_has_flag(curr::UInt32, flag::UInt32) begin
+            @requires flag != UInt32(0)
+            @ensures r -> r
+        end
+        rep_u32_ce = verify(u32_has_flag, (UInt32, UInt32))
+        @test any(o -> o.kind === :ensures && o.status === :failed &&
+                       any(p -> occursin("counterexample:", p) && !occursin("= -", p), o.provenance),
+                  rep_u32_ce.obligations)
+
+        u8_inc_ok(x::UInt8) = x + UInt8(1)
+        @contract u8_inc_ok(x::UInt8) begin
+            @requires x < typemax(UInt8)
+            @ensures r -> r > x && r <= typemax(UInt8)
+        end
+        @test_verified u8_inc_ok(UInt8)
+
+        # Actionable `:modifies` suggestion when Vector parameters lack `!Base.mightalias`
+        z_copy_ne_bad!(dst::Vector{Int}, src::Vector{Int}) = (dst[1] = src[1]; dst)
+        @contract z_copy_ne_bad!(dst::Vector{Int}, src::Vector{Int}) begin
+            @requires !isempty(dst) && !isempty(src) && dst !== src
+            @modifies dst
+        end
+        rep_mod_sugg = verify(z_copy_ne_bad!, (Vector{Int}, Vector{Int}))
+        @test any(o -> o.kind === :modifies && o.status === :failed &&
+                       occursin("!Base.mightalias", o.suggestion),
+                  rep_mod_sugg.obligations)
+
+        # Modular non-inlining of `@contract` / `@axiom` callees without `@noinline`
+        function m_push_byte!(buf::Vector{UInt8}, b::UInt8)
+            push!(buf, b)
+            return length(buf)
+        end
+        @contract m_push_byte!(buf::Vector{UInt8}, b::UInt8) begin
+            @modifies buf
+            @ensures length(buf) == @old(length(buf)) + 1
+            @ensures r -> r == length(buf)
+        end
+        function m_pop_byte!(buf::Vector{UInt8})
+            return pop!(buf)
+        end
+        @axiom m_pop_byte!(buf::Vector{UInt8}) begin
+            @requires !isempty(buf)
+            @modifies buf
+            @ensures length(buf) == @old(length(buf)) - 1
+        end
+        function m_transfer_triplet!(src::Vector{UInt8}, dst::Vector{UInt8}, b1::UInt8, b2::UInt8, b3::UInt8)
+            m_push_byte!(src, b1)
+            m_push_byte!(src, b2)
+            m_push_byte!(src, b3)
+            m_push_byte!(dst, m_pop_byte!(src))
+            m_push_byte!(dst, m_pop_byte!(src))
+            m_push_byte!(dst, m_pop_byte!(src))
+            return nothing
+        end
+        @contract m_transfer_triplet!(src::Vector{UInt8}, dst::Vector{UInt8}, b1::UInt8, b2::UInt8, b3::UInt8) begin
+            @requires src !== dst
+            @ensures length(src) == @old(length(src))
+            @ensures length(dst) == @old(length(dst)) + 3
+        end
+        @test_verified m_transfer_triplet!(Vector{UInt8}, Vector{UInt8}, UInt8, UInt8, UInt8)
+
+        # Contracted callee `@requires` is still enforced on constant-arg call sites (no concrete-eval bypass)
+        m_pos_inc(x::Int) = x + 1
+        @contract m_pos_inc(x::Int) @requires(x > 0)
+        m_bad_const_call() = m_pos_inc(-5)
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_bad_const_call, ()).obligations)
+
+        # Generic immutable struct piping (PhiNode, ifelse, ===, constants, @ensures)
+        struct MInterval
+            lo::Int
+            hi::Int
+        end
+        function m_clamp_interval(iv::MInterval, cond::Bool)
+            r = cond ? MInterval(iv.lo, iv.hi) : MInterval(0, 10)
+            return ifelse(r === MInterval(0, 10), r, MInterval(r.lo, r.hi))
+        end
+        @contract m_clamp_interval(iv::MInterval, cond::Bool) begin
+            @requires iv.lo <= iv.hi
+            @ensures r -> r.lo <= r.hi
+        end
+        @test_verified m_clamp_interval(MInterval, Bool)
+
+        # UnitRange argument + @inbounds loop (purely via generic immutable struct pipe)
+        function m_sum_range(a::Vector{Int}, r::UnitRange{Int})
+            s = 0
+            for i in r
+                @inbounds s += a[i]
+            end
+            return s
+        end
+        @contract m_sum_range(a::Vector{Int}, r::UnitRange{Int}) begin
+            @requires first(r) >= 1 && last(r) <= length(a)
+        end
+        @test_verified m_sum_range(Vector{Int}, UnitRange{Int})
+
+        # All-width integer & Bool Vector element modeling (`memoryrefget`/`memoryrefset!`)
+        function m_byte_roundtrip!(buf::Vector{UInt8}, x::UInt8)
+            buf[1] = x
+            return buf[1]
+        end
+        @contract m_byte_roundtrip!(buf::Vector{UInt8}, x::UInt8) begin
+            @requires length(buf) >= 1
+            @modifies buf
+            @ensures r -> r === x
+        end
+        @test_verified m_byte_roundtrip!(Vector{UInt8}, UInt8)
+
+        function m_bool_flip!(flags::Vector{Bool}, b::Bool)
+            flags[1] = !b
+            return flags[1]
+        end
+        @contract m_bool_flip!(flags::Vector{Bool}, b::Bool) begin
+            @requires length(flags) >= 1
+            @modifies flags
+            @ensures r -> r === !b
+        end
+        @test_verified m_bool_flip!(Vector{Bool}, Bool)
+
+        # @old(...) returning a Tuple across mutation
+        function m_swap_ends!(v::Vector{Int})
+            t = v[1]
+            v[1] = v[end]
+            v[end] = t
+            return nothing
+        end
+        @contract m_swap_ends!(v::Vector{Int}) begin
+            @requires length(v) >= 2
+            @modifies v
+            @ensures (v[1], v[end]) === (@old((v[1], v[end]))[2], @old((v[1], v[end]))[1])
+        end
+        @test_verified m_swap_ends!(Vector{Int})
+
+        # Immutable struct wrapping a Vector with `@modifies` framing (positive & aliasing negative)
+        struct MVecWrap
+            data::Vector{Int}
+        end
+        function m_write_wrap!(w::MVecWrap, other::Vector{Int}, x::Int)
+            w.data[1] = x
+            return other[1]
+        end
+        @contract m_write_wrap!(w::MVecWrap, other::Vector{Int}, x::Int) begin
+            @requires length(w.data) >= 1 && length(other) >= 1 && !Base.mightalias(w.data, other)
+            @modifies w
+            @ensures r -> r === @old(other[1])
+        end
+        @test_verified m_write_wrap!(MVecWrap, Vector{Int}, Int)
+
+        function m_write_wrap_alias!(w::MVecWrap, other::Vector{Int}, x::Int)
+            w.data[1] = x
+            return nothing
+        end
+        @contract m_write_wrap_alias!(w::MVecWrap, other::Vector{Int}, x::Int) begin
+            @requires length(w.data) >= 1 && length(other) >= 1
+            @modifies w
+        end
+        @test any(o -> o.kind === :modifies && o.status === :failed,
+                  verify(m_write_wrap_alias!, (MVecWrap, Vector{Int}, Int)).obligations)
+
+        # Soundness: per-width `shl_int` must NOT conflate UInt8 and UInt64 shifts (k=8 => 0 vs 256)
+        m_shl_cross_width(k::UInt8) = UInt64(Core.Intrinsics.shl_int(UInt8(1), k)) == Core.Intrinsics.shl_int(UInt64(1), UInt64(k))
+        @contract m_shl_cross_width(k::UInt8) @ensures r -> r
+        @test any(o -> o.kind === :ensures && o.status !== :proved,
+                  verify(m_shl_cross_width, (UInt8,)).obligations)
+
+        # Soundness: `@modifies` on unsupported try/catch CFG must emit `:unknown`, not pass vacuously
+        function m_try_mod!(v::Vector{Int})
+            try
+                v[1] = 1
+            catch
+            end
+            return nothing
+        end
+        @contract m_try_mod!(v::Vector{Int}) @modifies()
+        @test any(o -> o.kind === :modifies && o.status === :unknown,
+                  verify(m_try_mod!, (Vector{Int},)).obligations)
+
+        # Soundness (Claude audit): quoted IR node must not resolve as current function's Argument
+        m_cmp_arg(x::Core.Argument) = x === Core.Argument(2)
+        @contract m_cmp_arg(x::Core.Argument) @ensures r -> r
+        @test any(o -> o.kind === :ensures && o.status === :failed,
+                  verify(m_cmp_arg, (Core.Argument,)).obligations)
+
+        # Soundness (Claude audit): later throwing callee `@ensures` must not justify earlier `@inbounds`
+        @noinline function m_chk_bounds(v::Vector{Int}, i::Int)
+            (1 <= i <= length(v)) || error("oob")
+            return nothing
+        end
+        @contract m_chk_bounds(v::Vector{Int}, i::Int) @ensures 1 <= i <= length(v)
+        function m_read_then_chk(v::Vector{Int}, i::Int)
+            x = @inbounds v[i]
+            m_chk_bounds(v, i)
+            return x
+        end
+        @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition,
+                  verify(m_read_then_chk, (Vector{Int}, Int)).obligations)
+
+        # Soundness (Claude audit): unchecked `setfield!(a, :size, (1000,))` must not prove `@inbounds a[1000]`
+        function m_fake_resize!(a::Vector{Int})
+            setfield!(a, :size, (1000,))
+            return @inbounds a[1000]
+        end
+        @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition,
+                  verify(m_fake_resize!, (Vector{Int},)).obligations)
+
+        # Local fresh Memory writes satisfy `@modifies()`
+        function m_local_mem_sum(n::Int)
+            m = Memory{Int}(undef, n)
+            m[1] = 42
+            return m[1]
+        end
+        @contract m_local_mem_sum(n::Int) begin
+            @requires n >= 1
+            @modifies()
+            @ensures r -> r == 42
+        end
+        @test_verified m_local_mem_sum(Int)
+
+        # Soundness (Claude audit): Vararg callee `@requires` packs varargs into a Tuple
+        @noinline m_va_callee(xs::Tuple{Int, Int}...) = xs[1][1]
+        @contract m_va_callee(xs::Tuple{Int, Int}...) @requires xs[1] === xs[2]
+        m_va_caller(a::Int, c::Int, d::Int) = m_va_callee((a, a), (c, d))
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_va_caller, (Int, Int, Int)).obligations)
+
+        # Soundness (Claude audit): loop-local Memory must not be anchored as loop-invariant
+        function m_loop_local_mem(n::Int)
+            s = 0
+            for i in 1:n
+                m = Memory{Int}(undef, i == n ? 1 : n)
+                @inbounds s += m[i]
+            end
+            return s
+        end
+        @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition,
+                  audit_inbounds(m_loop_local_mem, (Int,)).obligations)
+
+        # Soundness (Claude audit): try/catch CFG always emits at least one `:unknown` obligation
+        function m_try_empty_report(v::Vector{Int}, x::Int)
+            try
+                return v[1] + m_pos_inc(x)
+            catch
+                return 0
+            end
+        end
+        @test any(o -> o.status === :unknown,
+                  verify(m_try_empty_report, (Vector{Int}, Int)).obligations)
+
+        # Contracted functor callee called from another function (positive & failing `@requires`)
+        struct MOffsetAdder
+            offset::Int
+        end
+        (a::MOffsetAdder)(x::Int) = x + a.offset
+        @contract (a::MOffsetAdder)(x::Int) begin
+            @requires a.offset >= 0 && x >= 0 && x <= 1000 && a.offset <= 1000
+            @ensures r -> r >= x
+        end
+        m_use_adder(a::MOffsetAdder, x::Int) = a(x)
+        @contract m_use_adder(a::MOffsetAdder, x::Int) begin
+            @requires a.offset >= 0 && a.offset <= 1000 && x >= 0 && x <= 1000
+            @ensures r -> r >= x
+        end
+        @test_verified m_use_adder(MOffsetAdder, Int)
+        m_use_adder_bad(a::MOffsetAdder, x::Int) = a(x)
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_use_adder_bad, (MOffsetAdder, Int)).obligations)
+
+        # Deferred callee `@requires` inside a loop (proved via Houdini + negative OOB + non-circularity)
+        @noinline function m_safe_get(v::Vector{Int}, i::Int)
+            return @inbounds v[i]
+        end
+        @contract m_safe_get(v::Vector{Int}, i::Int) begin
+            @requires 1 <= i <= length(v)
+            @ensures r -> r === v[i]
+        end
+        function m_sum_via_callee(v::Vector{Int})
+            s = 0
+            for i in 1:length(v)
+                s += m_safe_get(v, i)
+            end
+            return s
+        end
+        @test_verified m_sum_via_callee(Vector{Int})
+
+        function m_sum_via_callee_oob(v::Vector{Int})
+            s = 0
+            for i in 1:(length(v) + 1)
+                s += m_safe_get(v, i)
+            end
+            return s
+        end
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_sum_via_callee_oob, (Vector{Int},)).obligations)
+
+        # Non-circularity: callee `@ensures` guarded by its own `@requires` must never self-bootstrap
+        @noinline m_self_boot(x::Int) = x
+        @contract m_self_boot(x::Int) begin
+            @requires x > 0
+            @ensures x > 0
+        end
+        m_call_self_boot(x::Int) = m_self_boot(x)
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_call_self_boot, (Int,)).obligations)
+
+        # Soundness: later non-terminating `:nothrow` callee must not prove earlier `@requires` or `@inbounds`
+        @noinline function m_spin_unless(c::Bool)
+            while !c
+            end
+            return nothing
+        end
+        @axiom m_spin_unless(c::Bool) @ensures c
+        function m_late_spin_req(v::Vector{Int}, i::Int)
+            x = m_safe_get(v, i)
+            m_spin_unless(1 <= i <= length(v))
+            return x
+        end
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_late_spin_req, (Vector{Int}, Int)).obligations)
+        function m_late_spin_inbounds(v::Vector{Int}, i::Int)
+            x = @inbounds v[i]
+            m_spin_unless(1 <= i <= length(v))
+            return x
+        end
+        @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition,
+                  verify(m_late_spin_inbounds, (Vector{Int}, Int)).obligations)
+
+        # Soundness: later framed `@modifies w` call must not retroactively prove earlier `setfield!(v, :size, (n,))`
+        @noinline m_req_nonneg_len(v::Vector{Int}) = length(v)
+        @contract m_req_nonneg_len(v::Vector{Int}) @requires length(v) >= 0
+        @noinline m_touch_w!(w::Vector{Int}) = (push!(w, 1); nothing)
+        @contract m_touch_w!(w::Vector{Int}) @modifies w
+        function m_setfield_then_framed!(v::Vector{Int}, w::Vector{Int}, n::Int)
+            setfield!(v, :size, (n,))
+            s = m_req_nonneg_len(v)
+            m_touch_w!(w)
+            return s
+        end
+        let obls = verify(m_setfield_then_framed!, (Vector{Int}, Vector{Int}, Int)).obligations
+            @test any(o -> o.kind === :callee_requires && o.status === :failed, obls)
+            @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition, obls)
+        end
+
+        # Soundness: memo key must include functor `self` type (`MPar{Int}` vs `MPar{UInt8}`)
+        struct MPar{T}
+            x::T
+        end
+        (p::MPar{T})(y::Int) where {T} = p.x isa Int ? y : y - 1
+        @contract (p::MPar{T})(y::Int) where {T} @ensures r -> r >= y
+        m_two_par(a::MPar{Int}, b::MPar{UInt8}, y::Int) = (a(y), b(y))
+        @contract m_two_par(a::MPar{Int}, b::MPar{UInt8}, y::Int) @ensures r -> r[2] >= y
+        @test any(o -> o.kind === :ensures && o.status === :failed,
+                  verify(m_two_par, (MPar{Int}, MPar{UInt8}, Int)).obligations)
+
+        # Soundness: violated `@requires` with `@modifies n` must not trust `@modifies` framing
+        @noinline m_bad_mod_scalar!(v::Vector{Int}, n::Int) = (v[1] = 99; nothing)
+        @axiom m_bad_mod_scalar!(v::Vector{Int}, n::Int) begin
+            @requires n > 0
+            @modifies n
+        end
+        function m_call_bad_mod_scalar!(v::Vector{Int}, n::Int)
+            m_bad_mod_scalar!(v, n)
+            return v[1]
+        end
+        @contract m_call_bad_mod_scalar!(v::Vector{Int}, n::Int) begin
+            @requires length(v) >= 1
+            @modifies()
+            @ensures r -> r === @old(v[1])
+        end
+        let obls = verify(m_call_bad_mod_scalar!, (Vector{Int}, Int)).obligations
+            @test any(o -> o.kind === :callee_requires && o.status === :failed, obls)
+            @test any(o -> o.kind === :ensures && o.status === :failed, obls)
+            @test any(o -> o.kind === :modifies && o.status === :failed, obls)
+        end
+
+        # Concurrent multi-threaded verification safety (zero TLS / global mutable caches)
+        tasks = [Threads.@spawn verify(m_hist!, (Vector{Int}, Vector{Int}, Int, Int)) for _ in 1:4]
+        for t in tasks
+            r = fetch(t)
+            @test r.rcjulia_ok && all(o -> o.status === :proved, r.obligations)
+        end
+    end)
+end
