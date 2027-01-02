@@ -119,3 +119,117 @@ let
     oc = Core.OpaqueClosure(ir)
     @test oc([1, 2, 3]) == 13
 end
+
+# Uncompiled native-owned ABIOverride CodeInstances must throw instead of
+# falling back to `jl_invoke` / `jl_invoke_deferred` on their underlying MethodInstance.
+@noinline abiuncomp(x::Int, y::Int) = x + y
+@noinline abiuncomp_src(x::Int) = x + 100
+@noinline abiuncomp_caller(x::Int) = abiuncomp_src(x)
+let
+    mi = only(Base.method_instances(abiuncomp, (Int, Int), Base.get_world_counter()))
+    src = only(code_typed(abiuncomp_src, (Int,)))[1]
+
+    # Direct `invoke` without inferred source
+    global uncomp_nat_ci = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abiuncomp), Int}, mi),
+        nothing, src.rettype, Any, nothing, nothing, Int32(0),
+        src.min_world, typemax(UInt), UInt32(0), nothing, src.debuginfo, src.edges)
+    @test_throws "Failed to invoke or compile ABI-overridden codeinst" invoke(abiuncomp, uncomp_nat_ci, 5)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[uncomp_nat_ci], Any[src])
+    @test invoke(abiuncomp, uncomp_nat_ci, 5) == 105
+
+    # Compiled `:invoke` via trampoline (`emit_tojlinvoke` / `linkCallTarget` / `emit_deferred_trampolines`)
+    global uncomp_nat_tramp_ci = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abiuncomp), Int}, mi),
+        nothing, src.rettype, Any, nothing, nothing, Int32(0),
+        src.min_world, typemax(UInt), UInt32(0), nothing, src.debuginfo, src.edges)
+    ir, _ = only(Base.code_ircode(abiuncomp_caller, (Int,)))
+    idx = findfirst(s -> isexpr(s, (:invoke, :call)), ir.stmts.stmt)
+    @assert idx !== nothing
+    ir.stmts.stmt[idx] = Expr(:invoke, uncomp_nat_tramp_ci, abiuncomp, Core.Argument(2))
+    ir.argtypes[1] = Tuple{}
+    oc = Core.OpaqueClosure(ir)
+    @test_throws "Failed to invoke or compile ABI-overridden codeinst" oc(5)
+    # Inserting a native-owned ABIOverride into `mi`'s cache must not hijack normal dispatch
+    ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, uncomp_nat_tramp_ci)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[uncomp_nat_tramp_ci], Any[src])
+    @test oc(5) == 105
+    @test abiuncomp(5, 7) == 12
+end
+
+# Uncompiled native-owned ABIOverride with `exctype = Union{}` must still be inferred as throwing ErrorException
+const uncomp_nat_nothrow_ci = let
+    mi = only(Base.method_instances(abiuncomp, (Int, Int), Base.get_world_counter()))
+    src = only(code_typed(abiuncomp_src, (Int,)))[1]
+    Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abiuncomp), Int}, mi),
+        nothing, Int, Union{}, nothing, nothing, Int32(0),
+        src.min_world, typemax(UInt), Compiler.encode_effects(Compiler.EFFECTS_TOTAL),
+        nothing, src.debuginfo, src.edges)
+end
+abiuncomp_call_nothrow(x::Int) = invoke(abiuncomp, uncomp_nat_nothrow_ci, x)
+@test ErrorException <: Base.infer_exception_type(abiuncomp_call_nothrow, (Int,))
+@test_throws "Failed to invoke or compile ABI-overridden codeinst" abiuncomp_call_nothrow(5)
+
+# Uncompiled native-owned ABIOverride that needs static parameters at run time
+let
+    mi = only(Base.method_instances(abisp, (Vector, Int), Base.get_world_counter()))
+    src = only(code_typed(abisp_src, (Vector,)))[1]
+    global uncomp_nat_sp_ci = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abisp), Vector}, mi),
+        nothing, src.rettype, Any, nothing, nothing, Int32(0),
+        src.min_world, typemax(UInt), UInt32(0), nothing, src.debuginfo, src.edges)
+    ir, _ = only(Base.code_ircode(abisp_caller, (Vector,)))
+    idx = findfirst(s -> isexpr(s, (:invoke, :call)), ir.stmts.stmt)
+    @assert idx !== nothing
+    ir.stmts.stmt[idx] = Expr(:invoke, uncomp_nat_sp_ci, abisp, Core.Argument(2))
+    ir.argtypes[1] = Tuple{}
+    oc = Core.OpaqueClosure(ir)
+    @test_throws "Failed to invoke or compile ABI-overridden codeinst" oc([1, 2, 3])
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[uncomp_nat_sp_ci], Any[src])
+    @test oc([1, 2, 3]) == 13
+end
+
+# CI equivalence for ABIOverrides: foreign owners identify their code so an equivalent
+# cached copy should match, whereas native-owned ABIOverrides with the same `(abi, mi)`
+# can have distinct bodies and must not be conflated.
+@noinline abiequiv_foreign(x::Int, y::Int) = x + y
+@noinline abiequiv_native(x::Int, y::Int) = x + y
+@noinline abiequiv_src200(x::Int) = x + 200
+let
+    src100 = only(code_typed(abiuncomp_src, (Int,)))[1]
+    src200 = only(code_typed(abiequiv_src200, (Int,)))[1]
+    w = max(src100.min_world, src200.min_world)
+    function make_oc(f, ci)
+        ir, _ = only(Base.code_ircode(abiuncomp_caller, (Int,)))
+        idx = findfirst(s -> isexpr(s, (:invoke, :call)), ir.stmts.stmt)
+        @assert idx !== nothing
+        ir.stmts.stmt[idx] = Expr(:invoke, ci, f, Core.Argument(2))
+        ir.argtypes[1] = Tuple{}
+        return Core.OpaqueClosure(ir)
+    end
+
+    # Foreign-owned ABIOverride: uncached duplicate resolves to equivalent cached copy
+    mf = only(Base.method_instances(abiequiv_foreign, (Int, Int), Base.get_world_counter()))
+    owner = SecondArgConstOverride(100)
+    f_cached = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abiequiv_foreign), Int}, mf),
+        owner, Int, Any, nothing, nothing, Int32(0), w, typemax(UInt), UInt32(0),
+        nothing, src100.debuginfo, src100.edges)
+    f_dup = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abiequiv_foreign), Int}, mf),
+        owner, Int, Any, nothing, nothing, Int32(0), w, typemax(UInt), UInt32(0),
+        nothing, src100.debuginfo, src100.edges)
+    ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mf, f_cached)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[f_cached], Any[src100])
+    @test ccall(:jl_get_ci_equiv, Any, (Any, UInt), f_dup, UInt(0)) === f_cached
+    @test make_oc(abiequiv_foreign, f_dup)(5) == 105
+
+    # Native-owned ABIOverride: two distinct bodies with the same `(abi, mi)` are not conflated
+    mn = only(Base.method_instances(abiequiv_native, (Int, Int), Base.get_world_counter()))
+    global nat_equiv_100 = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abiequiv_native), Int}, mn),
+        nothing, Int, Any, nothing, nothing, Int32(0), w, typemax(UInt), UInt32(0),
+        nothing, src100.debuginfo, src100.edges)
+    global nat_equiv_200 = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abiequiv_native), Int}, mn),
+        nothing, Int, Any, nothing, nothing, Int32(0), w, typemax(UInt), UInt32(0),
+        nothing, src200.debuginfo, src200.edges)
+    ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mn, nat_equiv_100)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[nat_equiv_100], Any[src100])
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[nat_equiv_200], Any[src200])
+    @test ccall(:jl_get_ci_equiv, Any, (Any, UInt), nat_equiv_200, UInt(0)) === nat_equiv_200
+    @test make_oc(abiequiv_native, nat_equiv_200)(5) == 205
+end

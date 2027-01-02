@@ -1960,6 +1960,7 @@ function find_cached_ci(interp::AbstractInterpreter, cache::InternalCodeCache,
     while code !== nothing
         if (ci_worlds_cover(code, valid_worlds) &&
                 code.owner === cache.owner &&
+                (cache.owner !== nothing || code.def === mi) &&
                 isdefined(code, :inferred, :acquire) &&
                 ci_meets_requirement(interp, code, source_mode))
             return code
@@ -1972,6 +1973,7 @@ end
 function ci_is_equivalent_winner(candidate::CodeInstance, ci::CodeInstance,
                                  valid_worlds::WorldRange)
     return (candidate !== ci &&
+        !(ci.owner === nothing && isa(ci.def, ABIOverride)) &&
         ci_worlds_cover(candidate, valid_worlds) &&
         candidate.def === ci.def &&
         candidate.owner === ci.owner &&
@@ -2407,10 +2409,11 @@ function mark_dominators!(likely::Vector{Bool}, domtree::DomTree, targets::Vecto
     return likely
 end
 
-# Whether `edge` is a CodeInstance of another owner. The JIT can only compile native code when
-# it is first called (see `emit_deferred_trampolines`): the runtime has no way to ask another
-# owner for code, so calling such a CodeInstance fails unless it was compiled with its caller.
-is_foreign_codeinst(@nospecialize edge) = edge isa CodeInstance && edge.owner !== nothing
+# Whether `ci` is a plain native CodeInstance (no custom owner or ABIOverride).
+# Only plain native CodeInstances can be compiled on demand when first called (see
+# `emit_deferred_trampolines`); foreign and ABI-overridden ones fail unless compiled
+# with their caller.
+is_plain_native_ci(ci::CodeInstance) = ci.owner === nothing && !isa(ci.def, ABIOverride)
 
 # collect a list of all code that is needed along with CodeInstance to codegen it fully
 # (with `likely_to_run`, only the callees of `:invoke` statements that are likely to run, so
@@ -2426,7 +2429,7 @@ function collectinvokes!(workqueue::CompilationQueue, ci::CodeInfo, sptypes::Vec
         stmt = src[i]
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
         if isexpr(stmt, :invoke) && likely_to_run !== nothing && !likely_to_run[i] &&
-                !is_foreign_codeinst(stmt.args[1])
+                (!(stmt.args[1] isa CodeInstance) || is_plain_native_ci(stmt.args[1]))
             # leave it to be compiled when first called, through a trampoline
             push!(deferred, stmt.args[1])
         elseif isexpr(stmt, :invoke) || isexpr(stmt, :invoke_modify)
@@ -2569,13 +2572,17 @@ function add_codeinsts_to_jit!(interp::AbstractInterpreter, ci, source_mode::UIn
         end
         src = ci_get_source(interp, callee)
         if !isa(src, CodeInfo)
-            newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI
-            if newcallee isa CodeInstance
-                callee === ci && (ci = newcallee) # ci stopped meeting the requirements after typeinf_ext last checked, try again with newcallee
-                callee in eager && push!(eager, newcallee)
-                push!(workqueue, newcallee)
-            end
-            if newcallee !== callee
+            if isa(callee.def, MethodInstance)
+                newcallee = typeinf_ext(workqueue.interp, callee.def, source_mode) # always SOURCE_MODE_ABI
+                if newcallee isa CodeInstance
+                    callee === ci && (ci = newcallee) # ci stopped meeting the requirements after typeinf_ext last checked, try again with newcallee
+                    callee in eager && push!(eager, newcallee)
+                    push!(workqueue, newcallee)
+                end
+                if newcallee !== callee
+                    markinspected!(workqueue, callee)
+                end
+            else
                 markinspected!(workqueue, callee)
             end
             continue
@@ -2633,7 +2640,7 @@ has_force_compile(src::CodeInfo) =
 function keep_deferred_sources!(codegen::IdDict{CodeInstance,CodeInfo}, deferred::Vector{Any})
     while !isempty(deferred)
         callee = pop!(deferred)
-        callee isa CodeInstance && callee.owner === nothing && !ci_has_invoke(callee) || continue
+        callee isa CodeInstance && is_plain_native_ci(callee) && !ci_has_invoke(callee) || continue
         (@atomic :monotonic callee.inferred) === nothing || continue
         src = get(codegen, callee, nothing)
         src isa CodeInfo || continue
@@ -2714,15 +2721,22 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             else
                 src = get(interp.codegen, callee, nothing)
                 if src === nothing
-                    newcallee = typeinf_ext(interp, mi, SOURCE_MODE_GET_SOURCE)
-                    if newcallee isa CodeInstance
-                        @assert use_const_api(newcallee) || haskey(interp.codegen, newcallee)
-                        push!(workqueue, newcallee)
+                    if isa(callee.def, MethodInstance)
+                        newcallee = typeinf_ext(interp, mi, SOURCE_MODE_GET_SOURCE)
+                        if newcallee isa CodeInstance
+                            @assert use_const_api(newcallee) || haskey(interp.codegen, newcallee)
+                            push!(workqueue, newcallee)
+                        end
+                        if newcallee !== callee
+                            markinspected!(workqueue, callee)
+                        end
+                        continue
                     end
-                    if newcallee !== callee
+                    src = ci_get_source(interp, callee)
+                    if !isa(src, CodeInfo)
                         markinspected!(workqueue, callee)
+                        continue
                     end
-                    continue
                 end
             end
             markinspected!(workqueue, callee)

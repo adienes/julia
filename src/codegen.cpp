@@ -6534,13 +6534,6 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, jl_expr_t *ex, jl_value_t *rt) 
     return emit_invoke(ctx, lival, argv, nargs, rt, false);
 }
 
-// True for a standard native CodeInstance (no custom owner or ABIOverride),
-// which is interchangeable with a bare MethodInstance invoke.
-static bool is_plain_native_ci(jl_code_instance_t *ci) JL_NOTSAFEPOINT
-{
-    return ci->owner == jl_nothing && !jl_is_abioverride(ci->def);
-}
-
 static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayRef<jl_cgval_t> argv, size_t nargs, jl_value_t *rt, bool always_inline)
 {
     ++EmittedInvokes;
@@ -8231,9 +8224,9 @@ static Function *emit_tojlinvoke(jl_code_instance_t *codeinst, Value *theFunc, j
     if (theFunc) {
         theFarg = literal_pointer_val(ctx, (jl_value_t*)codeinst);
     }
-    else if (codeinst->owner != jl_nothing) {
-        // `jl_invoke` would run the native specialization; a foreign CI must be
-        // compiled by its owner, otherwise `jl_invoke_target` errors
+    else if (!is_plain_native_ci(codeinst)) {
+        // `jl_invoke` would run the native specialization; a foreign or ABI-overridden
+        // CI must be compiled explicitly, otherwise `jl_invoke_target` errors
         theFunc = prepare_call(jlinvoketarget_func);
         theFarg = literal_pointer_val(ctx, (jl_value_t*)codeinst);
     }

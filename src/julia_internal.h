@@ -873,6 +873,13 @@ STATIC_INLINE jl_method_instance_t *jl_get_ci_mi(jl_code_instance_t *ci JL_PROPA
     return (jl_method_instance_t*)def;
 }
 
+// True for a plain native CodeInstance (no custom owner or ABIOverride),
+// which is interchangeable with a bare MethodInstance invoke.
+STATIC_INLINE int is_plain_native_ci(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    return ci->owner == jl_nothing && !jl_is_abioverride(ci->def);
+}
+
 // Resolve a static-parameter env slot for a direct (defined) read: a plain
 // value is itself; a pinned (lb == ub) env uncertainty marker
 // (`svec(tvar, constrained)`, see `subtype.c`) is defined up to type equality

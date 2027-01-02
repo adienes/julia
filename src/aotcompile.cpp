@@ -829,11 +829,14 @@ static jl_compiled_functions_t::iterator get_ci_equiv_compiled(jl_code_instance_
 // containing the world age range of the given CodeInstance.
 static jl_code_instance_t *jl_get_ci_equiv_range(jl_code_instance_t *ci JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
 {
+    jl_value_t *def = ci->def;
+    jl_value_t *owner = ci->owner;
+    // A native-owned ABIOverride has no owner identity distinguishing its body.
+    if (owner == jl_nothing && jl_is_abioverride(def))
+        return ci;
     size_t target_min = jl_atomic_load_relaxed(&ci->min_world);
     size_t target_max = jl_atomic_load_relaxed(&ci->max_world);
-    jl_value_t *def = ci->def;
     jl_method_instance_t *mi = jl_get_ci_mi(ci);
-    jl_value_t *owner = ci->owner;
     jl_value_t *rettype = ci->rettype;
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     while (codeinst) {

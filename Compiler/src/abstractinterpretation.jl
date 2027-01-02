@@ -2573,10 +2573,10 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
                 end
                 return Future(CallMeta(Bottom, ErrorException, EFFECTS_THROWS, NoCallInfo()))
             end
-            # a foreign CodeInstance throws if its owner has not added code for it to the JIT
-            # (a native one falls back to `jl_invoke` of its MethodInstance)
+            # a foreign or ABI-overridden CodeInstance throws if it has no code in the JIT
+            # (a plain native one falls back to `jl_invoke` of its MethodInstance)
             # TODO: When we add curing, we may want to assume this is nothrow
-            if method_or_ci.owner !== nothing
+            if !is_plain_native_ci(method_or_ci)
                 exct_ci = Union{exct_ci, ErrorException}
             end
             update_valid_age!(sv, our_world, callee_valid_range)
