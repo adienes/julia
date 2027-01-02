@@ -55,7 +55,7 @@ function count_statuses(rep)
     proved  = count(o -> o.status === :proved, rep.obligations)
     needs   = count(o -> o.status === :needs_precondition, rep.obligations)
     failed  = count(o -> o.status === :failed, rep.obligations)
-    skipped = count(o -> o.status === :skipped, rep.obligations)
+    skipped = count(o -> o.status === :unknown, rep.obligations)
     return (; total=length(rep.obligations), proved, needs, failed, skipped)
 end
 

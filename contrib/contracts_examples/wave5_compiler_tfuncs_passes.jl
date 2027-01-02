@@ -406,7 +406,7 @@ end
 
         # Documented Stage 1 verifier gaps on real Wave 5B routines
         rep_ft = verify(Compiler.find_tfunc, (Any,))
-        @test any(o -> o.status === :skipped, rep_ft.obligations) # Union{Nothing, Int} disjunction outside Stage 1
+        @test any(o -> o.status === :unknown, rep_ft.obligations) # Union{Nothing, Int} disjunction outside Stage 1
 
         rep_ps = verify(Compiler.plus_saturate, (Int, Int))
         @test any(o -> o.status === :failed, rep_ps.obligations) # signed overflow wrap-around semantics in `max(x, y, x + y)`

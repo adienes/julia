@@ -441,7 +441,7 @@ end
 
         # Gap 4: Unsigned `UInt64` return postcondition skipped (`Downloads.grace_ms`).
         g_gm = verify(Downloads.grace_ms, (Int,))
-        @test length(g_gm.obligations) == 1 && g_gm.obligations[1].status === :skipped
+        @test length(g_gm.obligations) == 1 && g_gm.obligations[1].status === :unknown
     end
 
 end

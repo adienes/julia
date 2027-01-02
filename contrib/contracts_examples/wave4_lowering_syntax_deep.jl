@@ -394,10 +394,10 @@ end
     @testset "4. Stage 1 Verifier Gap Diagnostics on Real JL/JS Targets" begin
         # Gap 1: Narrow / unsigned integer widths (`Int32`, `UInt32`) are skipped by Stage 1.
         g_i32 = verify(JL._encoded_len, (Int32,))
-        @test length(g_i32.obligations) == 1 && g_i32.obligations[1].status === :skipped
+        @test length(g_i32.obligations) == 1 && g_i32.obligations[1].status === :unknown
 
         g_u32 = verify(JS.span, (JS.GreenNode{JS.SyntaxHead},))
-        @test length(g_u32.obligations) == 1 && g_u32.obligations[1].status === :skipped
+        @test length(g_u32.obligations) == 1 && g_u32.obligations[1].status === :unknown
 
         # Gap 2: Bitwise shift (`>>`) on `UInt16` flags is not modeled by Stage 1 linear arithmetic.
         g_bit = verify(JS.numeric_flags, (UInt16,))

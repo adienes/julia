@@ -225,7 +225,7 @@ end
 
 # --- 1C. Verifier Friction Probes (Expected Non-Proved Under AUFLIA) ---
 
-# Quadratic packed-triangular index `i + div(j * (j - 1), 2)` hits AUFLIA nonlinearity (`:skipped`).
+# Quadratic packed-triangular index `i + div(j * (j - 1), 2)` hits AUFLIA nonlinearity (`:unknown`).
 function w7_uppertri_packed_idx(i::Int, j::Int, n::Int)
     return i + div(j * (j - 1), 2)
 end
@@ -478,7 +478,7 @@ end
 
         # Documented verifier friction: quadratic `j * (j - 1)` is skipped in AUFLIA
         rep_nl = verify(w7_uppertri_packed_idx, (Int, Int, Int))
-        @test any(o -> o.status === :skipped, rep_nl.obligations)
+        @test any(o -> o.status === :unknown, rep_nl.obligations)
 
         # Runtime sanity of verified kernels
         @test w7_banded_storage_row(3, 2, 2, 1, 5, 5) == 3

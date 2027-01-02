@@ -270,10 +270,10 @@ end
         @test any(o -> o.status === :failed, rep_follow.obligations) # needs quantified array-element invariant
 
         rep_ord = verify(Compiler.get_atomic_order, (Symbol, Bool, Bool))
-        @test any(o -> o.status === :skipped, rep_ord.obligations) # struct field `r.x` outside Stage 1
+        @test any(o -> o.status === :unknown, rep_ord.obligations) # struct field `r.x` outside Stage 1
 
         rep_fidx = verify(Compiler.try_compute_fieldidx, (DataType, Int))
-        @test any(o -> o.status === :skipped, rep_fidx.obligations) # Union{Nothing, Int} disjunction outside Stage 1
+        @test any(o -> o.status === :unknown, rep_fidx.obligations) # Union{Nothing, Int} disjunction outside Stage 1
     end
 
     @testset "2. @inbounds audit on Compiler.collect_argtypes and Compiler.is_all_const_call" begin

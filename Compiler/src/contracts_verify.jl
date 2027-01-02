@@ -130,7 +130,7 @@ end
 
 struct VerificationObligation
     kind::Symbol              # :boundscheck | :inbounds_call | :callee_requires | :ensures | :modifies | :inference | :rcjulia
-    status::Symbol            # :proved | :needs_precondition | :failed | :skipped | :trusted
+    status::Symbol            # :proved | :needs_precondition | :failed | :unknown | :trusted
     stmt_idx::Int
     file::Symbol
     line::Int
@@ -171,17 +171,17 @@ function Base.show(io::IO, r::VerificationReport)
     n_proved = count(o -> o.status === :proved, r.obligations)
     n_needs  = count(o -> o.status === :needs_precondition, r.obligations)
     n_failed = count(o -> o.status === :failed, r.obligations)
-    n_skip   = count(o -> o.status === :skipped, r.obligations)
+    n_unkn   = count(o -> o.status === :unknown, r.obligations)
     n_trust  = count(o -> o.status === :trusted, r.obligations)
     trust_str = n_trust > 0 ? ", $n_trust trusted" : ""
     println(io, "VerificationReport for ", r.func_name, r.argtypes,
             " — ", length(r.obligations), " obligation(s): ",
             n_proved, " proved, ", n_needs, " needs precondition, ",
-            n_failed, " failed, ", n_skip, " skipped", trust_str)
+            n_failed, " failed, ", n_unkn, " unknown", trust_str)
     for o in r.obligations
         tag, color = o.status === :proved             ? ("PROVED", :green) :
                      o.status === :needs_precondition ? ("NEEDS ", :yellow) :
-                     o.status === :skipped            ? ("SKIP  ", :cyan) :
+                     o.status === :unknown            ? ("UNKN  ", :yellow) :
                      o.status === :trusted            ? ("TRUST ", :magenta) :
                                                         ("FAILED", :red)
         print(io, "  ")
@@ -2098,7 +2098,7 @@ function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_
         if !enc.is_predicate && has_flag(enc.ir.stmts.flag[idx], IR_FLAG_INBOUNDS)
             file, line = _stmt_location(enc.ir, idx)
             push!(enc.obligations, VerificationObligation(
-                :inbounds_call, :skipped, idx, file, line,
+                :inbounds_call, :unknown, idx, file, line,
                 "unverified `@inbounds` call to $(callee)",
                 "", String["non-inlined `@inbounds` call has no verified `@contract`"]))
         end
@@ -2125,7 +2125,7 @@ function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_
                 if p_expr === nothing
                     all_req_proved = false
                     push!(enc.obligations, VerificationObligation(
-                        :callee_requires, :skipped, idx, file, line,
+                        :callee_requires, :unknown, idx, file, line,
                         "$(cmeta.func_name) `@requires $(cl.expr_str)`", "", String[err]))
                 else
                     status, model = z3_check_sat!(enc.z3, "(and $reach (not $p_expr))"; model_exprs=enc.model_vars)
@@ -2143,7 +2143,7 @@ function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_
                     else
                         all_req_proved = false
                         push!(enc.obligations, VerificationObligation(
-                            :callee_requires, :skipped, idx, file, line,
+                            :callee_requires, :unknown, idx, file, line,
                             "$(cmeta.func_name) `@requires $(cl.expr_str)`", "", String["Z3 returned unknown/timeout"]))
                     end
                 end
@@ -2910,7 +2910,7 @@ function _check_boundscheck_obligations!(enc::SMTEncoder)
                 isempty(ce) ? String[] : String[ce]))
         else
             push!(enc.obligations, VerificationObligation(
-                :boundscheck, :skipped, idx, file, line,
+                :boundscheck, :unknown, idx, file, line,
                 "in-bounds access", "", String["Z3 returned unknown/timeout"]))
         end
     end
@@ -2932,7 +2932,7 @@ function _check_boundscheck_obligations!(enc::SMTEncoder)
                 isempty(ce) ? String[] : String[ce]))
         else
             push!(enc.obligations, VerificationObligation(
-                :boundscheck, :skipped, bc_idx, file, line,
+                :boundscheck, :unknown, bc_idx, file, line,
                 "in-bounds memoryref access", "", String["Z3 returned unknown/timeout"]))
         end
     end
@@ -2943,7 +2943,7 @@ function _check_boundscheck_obligations!(enc::SMTEncoder)
         if Meta.isexpr(st, :boundscheck) && !isempty(st.args) && st.args[1] === false
             file, line = _stmt_location(enc.ir, idx)
             push!(enc.obligations, VerificationObligation(
-                :boundscheck, :skipped, idx, file, line,
+                :boundscheck, :unknown, idx, file, line,
                 "unstructured `@inbounds` boundscheck", "",
                 String["unrecognized or impure Expr(:boundscheck, false) region"]))
         end
@@ -2970,7 +2970,7 @@ function _check_ensures_obligations!(enc::SMTEncoder, cmeta, argtypes::Tuple,
             ens_svs = SymVal[rval, pred_base_svs...]
             p_expr, err = _encode_predicate_clause(enc, cl.pred_fn, ens_arg_ts, ens_svs, enc.entry_heap, rheap)
             if p_expr === nothing
-                overall = :skipped
+                overall = :unknown
                 push!(ce_lines, err)
                 break
             end
@@ -2979,7 +2979,7 @@ function _check_ensures_obligations!(enc::SMTEncoder, cmeta, argtypes::Tuple,
                 continue
             elseif status === :sat
                 if enc.has_unmodeled
-                    overall = :skipped
+                    overall = :unknown
                     append!(ce_lines, enc.unmodeled_reasons)
                 else
                     overall = :failed
@@ -2988,7 +2988,7 @@ function _check_ensures_obligations!(enc::SMTEncoder, cmeta, argtypes::Tuple,
                 end
                 break
             else
-                overall = :skipped
+                overall = :unknown
                 push!(ce_lines, "Z3 returned unknown/timeout")
                 break
             end
@@ -3138,16 +3138,7 @@ end
 # ============================================================================
 
 function _is_report_clean(rep::VerificationReport)
-    rep.rcjulia_ok || return false
-    for o in rep.obligations
-        if o.status === :failed || o.status === :needs_precondition ||
-           (o.status === :skipped && (o.kind === :boundscheck || o.kind === :inbounds_call ||
-            o.kind === :callee_requires || o.kind === :ensures || o.kind === :modifies ||
-            o.kind === :inference))
-            return false
-        end
-    end
-    return true
+    return rep.rcjulia_ok && all(o -> o.status === :proved || o.status === :trusted, rep.obligations)
 end
 
 function _verify_mi(ctx::VerifyContext, mi::Core.MethodInstance, @nospecialize(f_opt);
@@ -3167,7 +3158,7 @@ function _verify_mi(ctx::VerifyContext, mi::Core.MethodInstance, @nospecialize(f
             ctx.hit_cycle[] = true
             return VerificationReport(fname, m, argtypes,
                 VerificationObligation[VerificationObligation(
-                    :inference, :skipped, 0, m.file, Int(m.line),
+                    :inference, :unknown, 0, m.file, Int(m.line),
                     "recursive contract cycle", "", String["active cycle on verify stack"])],
                 String[], true)
         end
@@ -3231,7 +3222,7 @@ function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(a
         return VerificationReport(fname, m, argtypes, obligations, warnings, true)
     end
 
-    if cmeta !== nothing && !isempty(cmeta.requires) && !audit_only && f !== nothing
+    if cmeta !== nothing && !audit_only && f !== nothing
         pred_arg_ts = cmeta.has_self_param ? (typeof(f), argtypes...) : argtypes
         for cl in cmeta.requires
             rc = check_rcjulia(cl.pred_fn, pred_arg_ts; world=ctx.world)
@@ -3240,6 +3231,18 @@ function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(a
                 push!(obligations, VerificationObligation(
                     :rcjulia, :failed, 0, cl.file, cl.line,
                     "RCJulia conformance for `@requires $(cl.expr_str)`", "", rc.reasons))
+            end
+        end
+        if !isempty(cmeta.ensures)
+            ens_arg_ts = (ret_t, pred_arg_ts...)
+            for cl in cmeta.ensures
+                rc = check_rcjulia(cl.pred_fn, ens_arg_ts; world=ctx.world)
+                if !rc.ok
+                    rcjulia_ok = false
+                    push!(obligations, VerificationObligation(
+                        :rcjulia, :failed, 0, cl.file, cl.line,
+                        "RCJulia conformance for `@ensures $(cl.expr_str)`", "", rc.reasons))
+                end
             end
         end
     end
@@ -3256,17 +3259,17 @@ function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(a
             if Meta.isexpr(st, :boundscheck) && !isempty(st.args) && st.args[1] === false
                 file, line = _stmt_location(ir, idx)
                 push!(obligations, VerificationObligation(
-                    :boundscheck, :skipped, idx, file, line, "in-bounds access", "", String[reason]))
+                    :boundscheck, :unknown, idx, file, line, "in-bounds access", "", String[reason]))
             end
         end
         if cmeta !== nothing && !audit_only
             for cl in cmeta.ensures
                 push!(obligations, VerificationObligation(
-                    :ensures, :skipped, 0, cl.file, cl.line, "`@ensures $(cl.expr_str)`", "", String[reason]))
+                    :ensures, :unknown, 0, cl.file, cl.line, "`@ensures $(cl.expr_str)`", "", String[reason]))
             end
             if cmeta.modifies !== nothing
                 push!(obligations, VerificationObligation(
-                    :modifies, :skipped, 0, cmeta.file, cmeta.line, "`@modifies`", "", String[reason]))
+                    :modifies, :unknown, 0, cmeta.file, cmeta.line, "`@modifies`", "", String[reason]))
             end
         end
         return VerificationReport(fname, m, argtypes, obligations, warnings, rcjulia_ok)
@@ -3327,13 +3330,13 @@ function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(a
                 if Meta.isexpr(st, :boundscheck) && !isempty(st.args) && st.args[1] === false
                     file, line = _stmt_location(ir, idx)
                     push!(enc.obligations, VerificationObligation(
-                        :boundscheck, :skipped, idx, file, line, "in-bounds access", "", String[reason]))
+                        :boundscheck, :unknown, idx, file, line, "in-bounds access", "", String[reason]))
                 end
             end
             if cmeta !== nothing && !audit_only
                 for cl in cmeta.ensures
                     push!(enc.obligations, VerificationObligation(
-                        :ensures, :skipped, 0, cl.file, cl.line, "`@ensures $(cl.expr_str)`", "", String[reason]))
+                        :ensures, :unknown, 0, cl.file, cl.line, "`@ensures $(cl.expr_str)`", "", String[reason]))
                 end
             end
             return VerificationReport(fname, m, argtypes, enc.obligations, warnings, rcjulia_ok)

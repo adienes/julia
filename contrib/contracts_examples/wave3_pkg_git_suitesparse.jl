@@ -376,7 +376,7 @@ function run_verify_group(title::String, targets)
         np = count(o -> o.status === :proved, rep.obligations)
         nn = count(o -> o.status === :needs_precondition, rep.obligations)
         nf = count(o -> o.status === :failed, rep.obligations)
-        ns = count(o -> o.status === :skipped, rep.obligations)
+        ns = count(o -> o.status === :unknown, rep.obligations)
         tot_p += np; tot_n += nn; tot_f += nf; tot_s += ns
         ok = (nn == 0 && nf == 0 && ns == 0 && np > 0)
         ok && (fully_proved += 1)

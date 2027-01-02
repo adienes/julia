@@ -693,17 +693,8 @@ macro code_verified(ex)
     end
 end
 
-function _check_test_verified(rep, allow_skipped::Bool)
-    has_bad = false
-    for o in rep.obligations
-        if o.status === :failed || o.status === :needs_precondition ||
-           (!allow_skipped && o.status === :skipped &&
-            (o.kind === :boundscheck || o.kind === :inbounds_call ||
-             o.kind === :callee_requires || o.kind === :ensures || o.kind === :modifies))
-            has_bad = true
-            break
-        end
-    end
+function _check_test_verified(rep)
+    has_bad = any(o -> o.status !== :proved && o.status !== :trusted, rep.obligations)
     if has_bad || !rep.rcjulia_ok
         error("`@test_verified` failed:\n" * sprint(show, rep))
     end
@@ -775,20 +766,10 @@ end
     @ensures isempty(a)
 end
 
-macro test_verified(args...)
-    if length(args) == 1
-        allow_skipped = false
-        ex = args[1]
-    elseif length(args) == 2 && Meta.isexpr(args[1], :(=)) &&
-           args[1].args[1] === :allow_skipped && args[1].args[2] isa Bool
-        allow_skipped = args[1].args[2]::Bool
-        ex = args[2]
-    else
-        throw(ArgumentError("usage: `@test_verified [allow_skipped=true] f(ArgType1, ...)`"))
-    end
+macro test_verified(ex)
     f, argtypes = _parse_call_macro_expr(ex)
     quote
-        $(_check_test_verified)($(verify)($(esc(f)), ($(map(esc, argtypes)...),)), $allow_skipped)
+        $(_check_test_verified)($(verify)($(esc(f)), ($(map(esc, argtypes)...),)))
     end
 end
 

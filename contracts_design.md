@@ -15,7 +15,7 @@ Rather than intertwining verification with JIT code generation or maintaining a 
 2. **One Unified Verifier Engine:** One `IRCode` → Z3 encoder inside `Compiler.ContractsVerifier` (loaded alongside `Compiler.TrimVerifier`, with zero hooks in `Compiler/src/optimize.jl` or `Compiler/src/types.jl`) drives `verify`, `audit_inbounds`, `@code_verified`, and `@test_verified`, and encodes both method bodies and `@requires`/`@ensures` predicates uniformly.
 3. **Actionable Diagnostics & Concrete Counterexamples:** Failed obligations surface concrete Z3 counterexamples (argument values, array lengths, and shared-buffer aliasing witnesses) and suggest missing `@requires !Base.mightalias(...)` clauses when separating buffers proves safety.
 4. **RCJulia Alignment:** Use RCJulia (side-effect-free, terminating, deterministic Julia, as explored in `JuliaLang/julia#62840`) to validate statically consumed `@requires` predicates.
-5. **Fail-Closed Soundness:** Every loop invariant is formally proved by Z3 (base case + inductive step across all back-edges); irreducible CFGs, unmodeled calls, and floating-point comparisons are handled conservatively; `@test_verified` fails closed on `:failed`, `:needs_precondition`, or `:skipped` obligations.
+5. **Fail-Closed Soundness:** Every loop invariant is formally proved by Z3 (base case + inductive step across all back-edges); irreducible CFGs, unmodeled calls, and floating-point comparisons are handled conservatively; `@test_verified` fails closed on any non-`:proved`/non-`:trusted` obligation (`:failed`, `:needs_precondition`, or `:unknown`) and on RCJulia conformance failures.
 
 ### Explicit Non-Goals
 - **JIT compiler optimization passes / automatic `@boundscheck` folding:** Contracts are a correctness overlay, not a compiler pass. No hooks in `NativeInterpreter`, `run_passes_ipo_safe`, or `OptimizationParams`, and no dual-`CodeInstance` handoff.
@@ -74,7 +74,7 @@ Proof status is **not** stored inside `ContractMetadata`. A caller may assume a 
 | **`@axiom`** | Attach a trusted ground-truth contract (`@requires`, `@ensures` with `@old`, `@modifies`) to an existing concrete method (invalidated on method redefinition). |
 | **`@requires` / `@ensures` / `@modifies` / `@old`** | Preconditions, postconditions, framing clauses, and pre-state captures inside `@contract` or `@axiom` (using standard Julia `!==` and `!Base.mightalias`). |
 | **`verify` / `@code_verified`** | Modular Z3 verification reporting proved, needs-precondition, failed, and skipped obligations with concrete counterexamples and suggested `@requires`. |
-| **`@test_verified`** | Fail-closed CI/test-suite assertion ensuring all obligations discharge cleanly (with optional `allow_skipped=true`). |
+| **`@test_verified`** | Fail-closed CI/test-suite assertion ensuring all obligations discharge cleanly (no `:unknown` escape hatch). |
 | **`audit_inbounds`** | Read-only `@inbounds` auditor verifying existing `@inbounds` sites on unannotated Julia / `Base` code with concrete counterexamples. |
 
 ---

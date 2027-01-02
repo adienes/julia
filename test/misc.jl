@@ -2269,16 +2269,24 @@ end
         @test_verified m_hist!(Vector{Int}, Vector{Int}, Int, Int)
         @test any(o -> o.kind === :callee_requires && o.status === :failed, verify(m_bad_caller, (Int, Int, Int, Int)).obligations)
 
-        # Fail-closed `@test_verified`: rejects skipped `:ensures` unless `allow_skipped=true`
+        # Fail-closed `@test_verified`: always rejects `:unknown` `:ensures` (no skip escape hatch)
         my_isqrt(n::Int) = isqrt(n)
         @contract my_isqrt(n::Int) begin
             @requires n >= 0
             @ensures r -> r * r <= n && (r + 1) * (r + 1) > n
         end
         rep_isqrt = verify(my_isqrt, (Int,))
-        @test any(o -> o.kind === :ensures && o.status === :skipped, rep_isqrt.obligations)
+        @test any(o -> o.kind === :ensures && o.status === :unknown, rep_isqrt.obligations)
         @test_throws ErrorException @test_verified my_isqrt(Int)
-        @test_verified allow_skipped=true my_isqrt(Int)
+
+        # RCJulia conformance is enforced on `@ensures` as well as `@requires`
+        const _IMPURE_ENS_CTR = Ref(0)
+        impure_ens_fn(x::Int) = x + 1
+        @contract impure_ens_fn(x::Int) @ensures(r -> (_IMPURE_ENS_CTR[] += 1; r > x))
+        rep_impure_ens = verify(impure_ens_fn, (Int,))
+        @test !rep_impure_ens.rcjulia_ok
+        @test any(o -> o.kind === :rcjulia && o.status === :failed, rep_impure_ens.obligations)
+        @test_throws ErrorException @test_verified impure_ens_fn(Int)
 
         # `check_rcjulia` rejects `:invoke` non-termination even alongside `checkbounds(Bool, ...)`
         @noinline function s_nonterm_invoked(x::Vector{Float64})
@@ -2801,7 +2809,7 @@ end
         @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_lshr_width, (Int8, UInt8)).obligations)
         @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_same_mem, (Int,)).obligations)
         @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_ptr_is_one, (Vector{Int},)).obligations)
-        @test any(o -> o.status === :skipped, audit_inbounds(z_try_catch, (Vector{Int}, Int)).obligations)
+        @test any(o -> o.status === :unknown, audit_inbounds(z_try_catch, (Vector{Int}, Int)).obligations)
         # Callable struct `verify(_ScaledAdder(10), (Int,))` must not crash
         @test verify(_ScaledAdder(10), (Int,)).func_name === :_ScaledAdder
 

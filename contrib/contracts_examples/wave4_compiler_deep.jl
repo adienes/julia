@@ -290,13 +290,13 @@ end
 
         # Documented Stage 1 verifier gaps on real Wave 4F Compiler routines
         rep_fca = verify(Compiler.find_constrained_arg, (Compiler.Conditional, Vector{Any}, Compiler.InferenceState))
-        @test any(o -> o.status === :skipped, rep_fca.obligations) # Union{Nothing, Int} disjunction outside Stage 1
+        @test any(o -> o.status === :unknown, rep_fca.obligations) # Union{Nothing, Int} disjunction outside Stage 1
 
         rep_uad = verify(Compiler.unionall_depth, (Any,))
         @test any(o -> o.status === :failed, rep_uad.obligations) # while-loop accumulator needs explicit loop invariant
 
         rep_cp = verify(Compiler.compute_preds, (Vector{Compiler.BasicBlock}, Vector{Int}, Vector{Int}, Int))
-        @test any(o -> o.status === :skipped, rep_cp.obligations) # nested helper obligations outside Stage 1
+        @test any(o -> o.status === :unknown, rep_cp.obligations) # nested helper obligations outside Stage 1
     end
 
     @testset "2. ContractsPass folding & dual-CodeInstance handoff on Wave 4F kernels" begin
