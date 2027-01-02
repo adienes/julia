@@ -2291,11 +2291,12 @@
       "mwe": "const U1 = Tuple{Vararg{T, 1}} where T<:Union{}; const U2 = Tuple{Vararg{T, 2}} where T<:Union{}; const U3 = Tuple{Vararg{T, 3}} where T<:Union{}; const U4 = Tuple{Vararg{T, 4}} where T<:Union{}; function f060(k::Int, r::Ref{Any}); x = r[]; if k == 1 && x isa U1; return x; elseif k == 2 && x isa U2; return x; elseif k == 3 && x isa U3; return x; elseif k == 4 && x isa U4; return x; else; return (); end; end; f060(5, Ref{Any}(0)) # Internal error during type inference: AssertionError(\"!(tail === Union{})\")!",
       "suspected_root_cause": "When merging `Tuple{}` with a `Vararg` whose unwrapped element type is `Union{}` (e.g., `TypeVar(:T, Union{}, Union{})`), `ti <: tail` holds while `tail === Union{}`, tripping `@assert !(tail === Union{})`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-lattice-inlining",
+        "commit": "6c41dd6714",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66401",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr": "https://github.com/JuliaLang/julia/pull/66401"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -3975,11 +3976,12 @@
       "mwe": "f = eval(Expr(:function, Expr(:call, :f_gcpb), Expr(:block, Expr(:gc_preserve_begin)))); f() # empty CodeInfo() -> Internal error BoundsError + SIGILL (signal 4)! eval(Expr(Symbol(\"latestworld-if-toplevel\"))) # body must terminate in return",
       "suspected_root_cause": "The `:gc_preserve_begin` and `:latestworld_if_toplevel` branches in `linear_ir.jl` ignore `in_tail_pos`, emitting no `return` and leaving an empty/unterminated `CodeInfo`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/julialowering-correctness",
+        "commit": "0ceac197de",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66403",
+        "notes": "Trimmed in PR #66403 to keep only :gc_preserve_begin fix; :latestworld_if_toplevel hunk dropped (subsumed by KenoAIStaging/julia@6239d8dcf9).",
+        "pr": "https://github.com/JuliaLang/julia/pull/66403"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4136,20 +4138,22 @@
       "mwe": "Meta.lower(Main, :(function f(); local x::(x = Int); x = 1; end)) # StackOverflowError!",
       "suspected_root_cause": "The `:(=)` branch of `analyze_variables!` recurses into `binding_type_ex(ctx, b)` without checking/updating `ctx.types_in_analysis`.",
       "dev_status": {
-        "status": "unfixed",
+        "status": "held_back_keno_overlap",
         "branch": null,
         "commit": null,
-        "pr_url": null,
-        "notes": null
+        "pr": null,
+        "notes": "Dropped from PR #66403 (commit 675f93495e); subsumed in #66149."
       },
       "upstream_tracking": {
         "known_issue": null,
         "keno_ai_bugs_list": false,
-        "keno_branch": null,
+        "keno_branch": "KenoAIStaging/julia@ec0186c2c3acf79b27ae6f9b504fe830f2b35f15",
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31",
-        "open_prs": []
+        "notes": "Dropped from PR #66403 (commit 675f93495e); subsumed in #66149.",
+        "last_checked": "2027-01-02",
+        "open_prs": [
+          "JuliaLang/julia#66149"
+        ]
       }
     },
     {
@@ -4536,9 +4540,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31",
-        "open_prs": []
+        "notes": "Covered by open PR #65584 (tfuncs: Refactor instanceof_tfunc).",
+        "last_checked": "2027-01-01",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65584"
+        ]
       }
     },
     {
@@ -4568,9 +4574,11 @@
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
-        "last_checked": "2026-12-31",
-        "open_prs": []
+        "notes": "Covered by open PR #65584 (tfuncs: Refactor instanceof_tfunc).",
+        "last_checked": "2027-01-01",
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65584"
+        ]
       }
     },
     {
@@ -4782,22 +4790,24 @@
       "mwe": "f_union(v::Vector{Any}) = (Union{v[1]}; :ok); f_union(Any[1]) # returns :ok instead of TypeError; g_union(v::Vector{Union{Int, typeof(Union{})}}) = Union{v[1]}; g_union(Union{Int, typeof(Union{})}[1]) # returns Union{} instead of TypeError",
       "suspected_root_cause": "For 1-arg `Union{x}`, `apply_type_tfunc` returns `tmeet(widenconst(x), Union{Type, TypeVar})` (not `=== Type`), so `apply_type_nothrow` hits `(headtype === Union) && return true` without checking `argtypes[2] \u2291 Union{Type, TypeVar}`.",
       "dev_status": {
-        "status": "pr_draft",
-        "branch": "fix-compiler-tfuncs",
-        "commit": "a4297aa068",
-        "pr": "https://github.com/JuliaLang/julia/pull/66370",
-        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66370, label `low priority CI`), Claude-reviewed on `fix-compiler-tfuncs` (a4297aa068): Compiler: Validate `Union` arguments in `apply_type_nothrow`"
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": "Dropped from PR #66370 (commit a4297aa068); subsumed in #66149."
       },
       "upstream_tracking": {
         "known_issue": null,
         "keno_ai_bugs_list": false,
-        "keno_branch": null,
+        "keno_branch": "KenoAIStaging/julia@606785104622c144f85bca308fc8c9b0003551a8",
         "related_issues": [
           "https://github.com/KenoAIStaging/julia/tree/fix/apply-type-nothrow"
         ],
-        "notes": "Novel (Keno's `fix/apply-type-nothrow` checks TypeVar occurrences, separate from 1-arg `Union{x}`).",
-        "last_checked": "2026-12-31",
-        "open_prs": []
+        "notes": "Dropped from PR #66370 (commit a4297aa068); subsumed in #66149.",
+        "last_checked": "2027-01-02",
+        "open_prs": [
+          "JuliaLang/julia#66149"
+        ]
       }
     },
     {
@@ -4878,11 +4888,12 @@
       "mwe": "const BadMem = GenericMemory{:invalid, Int, Core.CPU}; (() -> (BadMem(undef, 1); :ok))() # :ok instead of ErrorException; (@noinline f() = (Core.memorynew(Memory{Nothing}, typemax(Int) - 1); :ok); f()) # :ok instead of ArgumentError; same for isbitsunion selector-byte overflow",
       "suspected_root_cause": "`memorynew_nothrow` skips kind/addrspace checks, checks `< typemax(Int)` instead of `< MAXINTVAL - 1`, and omits the selector byte per element for `isbitsunion`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-tfuncs-soundness",
+        "commit": "4a689c1114",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66402",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr": "https://github.com/JuliaLang/julia/pull/66402"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -4941,11 +4952,12 @@
       "mwe": "call_ptr_add(v::Vector{Ptr}) = (Core.Intrinsics.add_int(v[1], v[2]); :ok); call_ptr_add(Ptr[Ptr{Int}(0), Ptr{Float64}(0)]) # returns :ok instead of ErrorException; @noinline bug_bitcast_ua(r::Ref{Type{Ptr{Int}}}) = (Core.Intrinsics.bitcast(r[], 0); 42); bug_bitcast_ua(Ref{Type{Ptr{Int}}}(Ptr{T} where Int<:T<:Int)) # returns 42 instead of TypeError",
       "suspected_root_cause": "`intrinsic_exct` checks `isprimitivetype` without `isconcretetype` (so `UnionAll` `Ptr` matches mismatched `Ptr{Int}`/`Ptr{Float64}`), and relies on `isconcrete` without checking `isa DataType` for `bitcast`/`have_fma`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr_url": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-tfuncs-soundness",
+        "commit": "340f073f45",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66402",
+        "notes": "Trimmed in PR #66402 to keep isconcretetype and argtypes[1] \u2291 DataType checks; checked-div TypeError->ErrorException change dropped (subsumed by KenoAIStaging/julia@01d1ef2e21).",
+        "pr": "https://github.com/JuliaLang/julia/pull/66402"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9222,9 +9234,9 @@
       "dev_status": {
         "status": "pr_draft",
         "branch": "fix-compiler-tfuncs",
-        "commit": "50f3a30641",
+        "commit": "1c3e83323e",
         "pr": "https://github.com/JuliaLang/julia/pull/66370",
-        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66370, label `low priority CI`), Claude-reviewed on `fix-compiler-tfuncs` (50f3a30641): Compiler: Handle `TypeEq` catch and `NamedTuple` nothrow in `apply_type`"
+        "notes": "Trimmed in PR #66370 to keep only _apply_type_tfunc !uncertain && !anyeq catch guard; NamedTuple apply_type_nothrow guard dropped (subsumed by KenoAIStaging/julia@6067851046)."
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9541,11 +9553,12 @@
       "suspected_root_cause": "Compiler/src/typelattice.jl:524 in \u2291(::PartialsLattice, a, b): when `a isa PartialOpaque` and `!(b isa PartialOpaque)`, it delegates `\u2291(widenlattice(lattice), widenconst(a), b)` without checking whether `b` is another PartialsLattice element (`PartialTask`, which is checked later at line 528). `ConstsLattice` passes `b::PartialTask` down to `JLTypeLattice`, throwing MethodError.",
       "contract_violated": "@contract Compiler.:(\u2291)(L::AbstractLattice, a, b) (@requires is_valid_lattice(L, a) && is_valid_lattice(L, b); @ensures r -> r isa Bool)",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-lattice-inlining",
+        "commit": "b811c9e876",
+        "pr": "https://github.com/JuliaLang/julia/pull/66401",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66401"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9578,11 +9591,12 @@
       "suspected_root_cause": "Compiler/src/typelattice.jl:662-670: `tmeet(::PartialsLattice, v::PartialOpaque, t)` computes `ti = typeintersect(widev, t)` and returns `PartialOpaque(ti, v.env, v.parent, v.source)` even when `ti` is a `Union`. Downstream `abstract_call_opaque_closure` (Compiler/src/abstractinterpretation.jl:3183) asserts `(unwrap_unionall(tt)::DataType)` and crashes.",
       "contract_violated": "@contract Compiler.tmeet(L::PartialsLattice, v::PartialOpaque, t::AnyType) (@ensures r -> !(r isa PartialOpaque) || unwrap_unionall(r.typ) isa DataType)",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-lattice-inlining",
+        "commit": "f994b7f65f",
+        "pr": "https://github.com/JuliaLang/julia/pull/66401",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66401"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9615,11 +9629,12 @@
       "suspected_root_cause": "Compiler/src/abstractinterpretation.jl:2795-2797 (`abstract_eval_get_binding_type`) and Compiler/src/tfuncs.jl:3341 (`builtin_effects`) return `EFFECTS_TOTAL` (`consistent=ALWAYS_TRUE`, `inaccessiblememonly=ALWAYS_TRUE`) with `NoCallInfo()` for non-constant `M::Module, s::Symbol`. Concrete evaluation folds `gbt(M, :y)` to `Const(Any)` at compile time with no binding backedge, permanently returning stale results across world ages. Additionally, `abstract_eval_get_binding_type` does not accept or check `saw_latestworld`.",
       "contract_violated": "@contract Compiler.abstract_eval_get_binding_type(...) (@ensures cm -> cm.info isa GlobalAccessInfo || !is_consistent(cm.effects))",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-lattice-inlining",
+        "commit": "0b0af7fb97",
+        "pr": "https://github.com/JuliaLang/julia/pull/66401",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66401"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9687,11 +9702,12 @@
       "suspected_root_cause": "Compiler/src/abstractinterpretation.jl:2090-2098 in `abstract_apply` (`isvarargtype(ti)` branch): `argt` is extracted from `cti` (which may hold extended lattice elements such as `Const(1)` or `PartialStruct` produced by `precise_container_type`/`abstract_iteration`) and passed directly to `Vararg{argt}` at line 2097 without calling `widenconst`.",
       "contract_violated": "@contract Vararg{T} (@requires T isa Type)",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-lattice-inlining",
+        "commit": "ca302cb23c",
+        "pr": "https://github.com/JuliaLang/julia/pull/66401",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66401"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -9977,11 +9993,12 @@
       "suspected_root_cause": "In src/jltypes.c:5456, jl_module_type->ismutationfree = 1 (with a comment noting modules use a separate binding/world-age system). In Compiler/src/tfuncs.jl:3166, getfield_effects checks `elseif is_mutation_free_argtype(obj)` to set `consistent = ALWAYS_TRUE` without first checking `hasintersect(widenconst_split(obj), Module)` (unlike the inaccessiblememonly branch 17 lines later at line 3183).",
       "contract_violated": "Consistency soundness: a function marked :consistent (+c) must return egal results for egal inputs regardless of mutable global state changes.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-tfuncs-soundness",
+        "commit": "ff1da82b26",
+        "pr": "https://github.com/JuliaLang/julia/pull/66402",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66402"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -10013,11 +10030,12 @@
       "suspected_root_cause": "In Compiler/src/tfuncs.jl:1117, the `isa(s, DataType)` branch returns `true` when `!boundscheck && s.name.n_uninitialized == 0 && (name \u2291 Int || name \u2291 Symbol)`. Module.name.n_uninitialized == 0, and unlike the Const/PartialStruct branch at line 1095 (`ismod && return false`), this branch fails to reject `s === Module`.",
       "contract_violated": "Nothrow soundness: a call inferred :nothrow (+n) and :noub (+u) must never throw an exception at runtime.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-tfuncs-soundness",
+        "commit": "13f502cb7c",
+        "pr": "https://github.com/JuliaLang/julia/pull/66402",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66402"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -10049,11 +10067,12 @@
       "suspected_root_cause": "In Compiler/src/tfuncs.jl:1522-1546, modifyfield!_tfunc and replacefield!_tfunc pass `o\u2032 = widenconst(o)` (which is `Type{Int}`) to `_fieldtype_tfunc(\ud835\udd43, o\u2032, f, exact, egal)`. `_fieldtype_tfunc` expects the instance's runtime type (`DataType`), not `Type{Int}`, and immediately returns `Bottom` at line 1749 (`isType(u) && return Bottom # type objects have no fields`).",
       "contract_violated": "Abstract interpretation soundness: if a call returns a value `v` at runtime, its inferred return type must satisfy `v isa rt` (and must never be `Union{}`).",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-tfuncs-soundness",
+        "commit": "2796739ad6",
+        "pr": "https://github.com/JuliaLang/julia/pull/66402",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66402"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -10129,12 +10148,15 @@
       },
       "upstream_tracking": {
         "known_issue": null,
-        "open_prs": [],
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65169",
+          "https://github.com/JuliaLang/julia/pull/64829"
+        ],
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Checked against JuliaLang/julia & KenoAIStaging/julia `next` (Compiler) \u2014 novel.",
-        "last_checked": "2026-12-31"
+        "notes": "Root cause of check_sp(::Union{T,Int}) MWE is src/subtype.c constrained bit returning svec(T, true); #65169/#64829 touch inliner/sparam handling.",
+        "last_checked": "2027-01-01"
       }
     },
     {
@@ -10237,12 +10259,14 @@
       },
       "upstream_tracking": {
         "known_issue": null,
-        "open_prs": [],
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65584"
+        ],
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Checked against JuliaLang/julia & KenoAIStaging/julia `next` (Compiler) \u2014 novel.",
-        "last_checked": "2026-12-31"
+        "notes": "Covered by open PR #65584 (tfuncs: Refactor instanceof_tfunc).",
+        "last_checked": "2027-01-01"
       }
     },
     {
@@ -11931,11 +11955,12 @@
       "suspected_root_cause": "JuliaLowering/src/desugaring.jl:2418 allocates `used = BitVector(undef, length(typevars))` instead of `falses(length(typevars))` and only sets `used[i] = true` for referenced typevars, leaving unreferenced entries with uninitialized heap bits that corrupt both `used_typevars` and `unused_typevars`.",
       "contract_violated": "For all i in 1:length(typevars), `select_used_typevars(uses, typevars)[i]` must be deterministically `false` unless `typevars[i]` is transitively referenced by `uses`.",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/julialowering-correctness",
+        "commit": "7a359d8ee0",
+        "pr": "https://github.com/JuliaLang/julia/pull/66403",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66403"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -11967,20 +11992,22 @@
       "suspected_root_cause": "JuliaLowering/src/desugaring.jl:3546-3557 (`_rewrite_ctor_new_calls`) guards only `is_leaf(ex0)` and fails to skip `is_quoted(ex0)` (`:inert` / `:syntaxinert`), rewriting the quoted `[:call new 1]` into desugared IR referencing `#ctor-self#`.",
       "contract_violated": "AST desugaring passes must not descend into quoted (`:inert` / `:syntaxinert`) subtrees.",
       "dev_status": {
-        "status": "unfixed",
+        "status": "held_back_keno_overlap",
         "branch": null,
         "commit": null,
         "pr": null,
-        "notes": null
+        "notes": "Dropped from PR #66403 (commit 25a39814be); subsumed in #66149."
       },
       "upstream_tracking": {
         "known_issue": null,
-        "open_prs": [],
+        "open_prs": [
+          "JuliaLang/julia#66149"
+        ],
         "keno_ai_bugs_list": false,
-        "keno_branch": null,
+        "keno_branch": "KenoAIStaging/julia@59ef6b54e28d006a7a8a27a646764aee3b08888e",
         "related_issues": [],
-        "notes": "Wave 5 newly discovered; pending full upstream issue sweep.",
-        "last_checked": "2026-12-31"
+        "notes": "Dropped from PR #66403 (commit 25a39814be); subsumed in #66149.",
+        "last_checked": "2027-01-02"
       }
     },
     {
@@ -13490,11 +13517,12 @@
       "suspected_root_cause": "Compiler/src/tfuncs.jl:1946-1955: `typeegal_apply_type_tfunc` unconditionally returns `Core.TypeEgal` when `argtypes[2]` is not a `Const`, forgetting that `Core.apply_type(Core.TypeEgal, Union{})` evaluates to `Core.TypeofBottom`, whose runtime type is `DataType` (not `Core.TypeEgal`). When `argtypes[2]` intersects `Core.TypeofBottom`, it must return `Union{Core.TypeEgal, Core.TypeEgal{Core.TypeofBottom}}` (or `Union{Core.TypeEgal, DataType}`).",
       "contract_violated": "@contract law_infer_runtime_soundness(f, sig, args) (@ensures r -> val isa Base.infer_return_type(f, Tuple{sig...}))",
       "dev_status": {
-        "status": "unfixed",
-        "branch": null,
-        "commit": null,
-        "pr": null,
-        "notes": null
+        "status": "pr_opened",
+        "branch": "fix/compiler-tfuncs-soundness",
+        "commit": "c964914b67",
+        "pr": "https://github.com/JuliaLang/julia/pull/66402",
+        "notes": "Draft PR opened with low priority CI; Claude-reviewed and rolled into AiNext.",
+        "pr_url": "https://github.com/JuliaLang/julia/pull/66402"
       },
       "upstream_tracking": {
         "known_issue": null,
@@ -15469,11 +15497,13 @@
       },
       "upstream_tracking": {
         "known_issue": null,
-        "open_prs": [],
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/65186"
+        ],
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
+        "notes": "Covered by open PR #65186 (Require a variable name after outer).",
         "last_checked": "2027-01-01"
       }
     },
@@ -16199,19 +16229,21 @@
       "suspected_root_cause": "`GetNativeEscapeCache` (`Compiler/src/optimize.jl:784`) returns `true` whenever `is_effect_free(effects) && is_inaccessiblememonly(effects)` without requiring `is_nothrow(effects)` (or alternatively `escape_invoke!` at `Compiler/src/ssair/EscapeAnalysis.jl:933-948` fails to add `ThrownEscape(pc)` when `!is_nothrow(ir, pc)` in the `cache === true` fast path).",
       "contract_violated": "EscapeAnalysis soundness law: any local allocation that escapes via an exception to a `catch` handler / global reference must never have `has_no_escape == true`.",
       "dev_status": {
-        "status": "draft_pr_open",
-        "branch": "fix/compiler-opt-escapeanalysis",
-        "commit": "0c678026dd",
-        "pr": "JuliaLang/julia#66406",
-        "notes": "Claude-reviewed; also fixes missing AliasInfo=true on ret (live finalizer miscompile) and mutable GlobalRef args in escape_invoke! cache===true fast path. Tested (EscapeAnalysis 1577/1577). Ready for draft PR pending user approval."
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": "Dropped from PR #66406 (commit 0c678026dd); subsumed in #66149."
       },
       "upstream_tracking": {
         "known_issue": null,
-        "open_prs": [],
+        "open_prs": [
+          "JuliaLang/julia#66149"
+        ],
         "keno_ai_bugs_list": false,
-        "keno_branch": null,
+        "keno_branch": "KenoAIStaging/julia@4f69ac35225fe031d21c1e7f17bb317b3374e491",
         "related_issues": [],
-        "notes": "Wave 7B newly discovered via EscapeAnalysis interprocedural cache audit; not present in contracts_bugs.json.",
+        "notes": "Dropped from PR #66406 (commit 0c678026dd); subsumed in #66149.",
         "last_checked": "2027-01-02"
       }
     },
@@ -16235,19 +16267,21 @@
       "suspected_root_cause": "`Compiler/src/ssair/EscapeAnalysis.jl:653-655` unconditionally skips `EnterNode` (`elseif isa(stmt, EnterNode); continue`), completely omitting `if isdefined(stmt, :scope); add_escape_change!(astate, stmt.scope, \u22a4); add_liveness_change!(astate, stmt.scope, pc); end`.",
       "contract_violated": "EscapeAnalysis soundness law: any allocated object installed on the task's dynamic scope stack and retrievable via `Core.current_scope()` must not be reported `has_no_escape == true` with empty `Liveness`.",
       "dev_status": {
-        "status": "draft_pr_open",
-        "branch": "fix/compiler-opt-escapeanalysis",
-        "commit": "9b15d9f091",
-        "pr": "JuliaLang/julia#66406",
-        "notes": "Claude-reviewed, tested (EscapeAnalysis 1577/1577). Ready for draft PR pending user approval."
+        "status": "held_back_keno_overlap",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": "Dropped from PR #66406 (commit 9b15d9f091); subsumed in #66149."
       },
       "upstream_tracking": {
         "known_issue": null,
-        "open_prs": [],
+        "open_prs": [
+          "JuliaLang/julia#66149"
+        ],
         "keno_ai_bugs_list": false,
-        "keno_branch": null,
+        "keno_branch": "KenoAIStaging/julia@4f69ac35225fe031d21c1e7f17bb317b3374e491",
         "related_issues": [],
-        "notes": "Wave 7B newly discovered via EscapeAnalysis audit of ScopedValues/EnterNode.scope; distinct from BUG-052 (which was in utilities.jl:foreach_ssavalue_use and already merged via PR #66367).",
+        "notes": "Dropped from PR #66406 (commit 9b15d9f091); subsumed in #66149.",
         "last_checked": "2027-01-02"
       }
     },
