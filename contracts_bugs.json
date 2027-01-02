@@ -15768,6 +15768,2324 @@
         "notes": "Wave 6 newly discovered via multi-function relational laws; pending full upstream issue sweep.",
         "last_checked": "2027-01-01"
       }
+    },
+    {
+      "wave": 7,
+      "wave_agent": "Wave 7A",
+      "title": "`typeintersect` on `Vararg` tuples commits vararg-tail TypeVar bounds unconditionally and drops valid tuples, causing silent wrong return values, wrong-method dispatch, spurious `MethodError`, and `SIGILL` crashes",
+      "component": "Runtime/Codegen",
+      "function": "typeintersect / jl_type_intersection (intersect_tuple / intersect_varargs)",
+      "severity": "critical",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified pure public-API reproducer on AiNext (uses only Tuple, Int, Float64, Vararg, Ref).",
+      "locations": [
+        "src/subtype.c:5792-5806"
+      ],
+      "mwe": "# 1. Silent wrong return value AND SIGILL crash:\nconst A1 = Tuple{Int, Vararg{Float64}}\nh_bind(x::Tuple{S, Vararg{T}}) where {T, S<:T} = (S, T)\nh_idx2(x::Tuple{S, Vararg{T}}) where {T, S<:T} = x[2]\n@noinline call_bind(r::Ref{A1}) = h_bind(r[])\n@noinline call_idx2(r::Base.RefValue{A1}) = h_idx2(r[])\nh_bind((1, 1.0))                         # (Int64, Union{Float64, Int64})\ncall_bind(Ref{A1}((1, 1.0)))             # (Int64, Int64) -- silently wrong!\nBase.infer_return_type(call_idx2, (Base.RefValue{A1},)) # Union{}!\n# call_idx2(Ref{A1}((1, 1.0)))           # signal 4: Illegal instruction (SIGILL)!\n\n# 2. Silent wrong-method dispatch & spurious MethodError:\nconst A2 = Tuple{Int, Vararg{T, N}} where {T, N}\ng(::Tuple{T, S, Vararg{T}}) where {T, S} = :specific\ng(::Any) = :fallback\n@noinline call_g(r::Ref{A2}) = g(r[])\ng((1, 1.0))                              # :specific\ncall_g(Ref{A2}((1, 1.0)))                # :fallback (wrong method!)\n\nf(::Tuple{T, S, Vararg{T}}) where {T, S} = (T, S)\n@noinline call_f(r::Ref{A2}) = f(r[])\ncall_f(Ref{A2}((1, 1.0)))                # throws spurious MethodError!\n\n# 3. 0-length vararg constraint leak:\ntypeintersect(Tuple{T, Vararg{T}} where T, Tuple{T, Vararg{Real, N}} where {T, N})\n# => Tuple{T, Vararg{T, N}} where {T<:Real, N} (drops (\"a\",)!)",
+      "observed": "1) `(1, 1.0)` satisfies both `Tuple{Int, Vararg{Float64}}` and `Tuple{S, Vararg{T}} where {T, S<:T}`, yet `typeintersect` returns `Tuple{S} where {T<:Int64, S<:T}` (1-tuples only). Compiled code silently returns `(Int64, Int64)` instead of `(Int64, Union{Float64, Int64})`, infers `x[2]` as `Union{}`, and crashes with `SIGILL` (signal 4) via LLVM `unreachable`. 2) `(1, 1.0)` satisfies both `Tuple{Int, Vararg{T, N}} where {T, N}` and `Tuple{T, S, Vararg{T}} where {T, S}`, yet `typeintersect` returns `Tuple{Int, Int, Vararg{Int, N}} where N`, causing compiled code to silently dispatch to `::Any` fallback (`:fallback`) or throw a spurious `MethodError`. 3) `(\"a\",)` satisfies both `Tuple{T, Vararg{T}} where T` and `Tuple{T, Vararg{Real, N}} where {T, N}`, yet `typeintersect` constrains `T<:Real` and excludes `(\"a\",)`.",
+      "expected": "`typeintersect(A, B)` must be a sound upper bound on `A \u2229 B`: for every value `x`, `x isa A && x isa B` must imply `x isa typeintersect(A, B)`. Compiled dispatch and return values must match dynamic semantics and never crash with `SIGILL`.",
+      "suspected_root_cause": "In `src/subtype.c:5792-5806` (`intersect_tuple`), when both sides reach their vararg tails (`vx && vy`), `intersect_varargs` intersects the element types and tightens shared `TypeVar` bounds directly in environment `e`, restoring `e` only when `ii == jl_bottom_type`. When the tail intersection is nonempty (e.g. `T<:Real` or `T<:Int`), those tightened constraints are committed onto earlier fixed-position variables even though the vararg tail can have length 0 (so those constraints need not hold for shorter tuples) or when a bounded vararg like `S<:T` can widen `T` to a union.",
+      "contract_violated": "`typeintersect` value-soundness law: `(x isa A) && (x isa B) => x isa typeintersect(A, B)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7A newly discovered via type-system relational laws and Vararg fuzzing; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      },
+      "id": "BUG-458"
+    },
+    {
+      "wave": 7,
+      "wave_agent": "Wave 7A",
+      "title": "`subtype` and `intersect` mishandle `Core.TypeofBottom` against invariant `Type{T}`, causing compiled `MethodError`/`isa` miscompilation and order-dependent type-cache subtyping/dispatch failures",
+      "component": "Runtime/Codegen",
+      "function": "jl_subtype / jl_type_intersection (subtype / intersect)",
+      "severity": "critical",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified pure public-API reproducer on AiNext.",
+      "locations": [
+        "src/subtype.c:3255-3307",
+        "src/subtype.c:6386-6402"
+      ],
+      "mwe": "# 1. Compiled MethodError & isa miscompilation from typeintersect === Union{}:\nf(::Type{Type{T}}) where T = 42\nv = Type{Core.TypeofBottom}[Type{Union{}}]\n@noinline call_f(v::Vector{Type{Core.TypeofBottom}}) = f(v[1])\n@noinline check_isa(v::Vector{Type{Core.TypeofBottom}}) = v[1] isa (Type{Type{T}} where T)\nf(Type{Union{}})         # => 42\ncall_f(v)                # => throws spurious MethodError(f, (Type{Union{}},))!\ncheck_isa(v)             # => false (expected true!)\ntypeintersect(Type{Type{T}} where T, Type{Core.TypeofBottom}) # => Union{}\n\n# 2. Order-dependent type-cache subtyping & dispatch corruption:\nstruct Box1{T}; x::T; end\nBox1{Type{Union{}}}; Box1{Type{Union{}}} <: (Box1{Type{T}} where T) # => true\nstruct Box2{T}; x::T; end\nBox2{Core.TypeofBottom}; Box2{Type{Union{}}} <: (Box2{Type{T}} where T) # => false!\nf2(::Box2{Type{T}}) where T = T\nf2(Box2{Type{Union{}}}(Union{})) # => throws MethodError!",
+      "observed": "1) `Type{Union{}}` is an instance of both `Type{Type{T}} where T` and `Type{Core.TypeofBottom}`, yet `typeintersect` returns `Union{}`. Compiled code replaces `f(v[1])` with `Core.throw_methoderror` (throwing `MethodError` on a call that returns `42`) and constant-folds `v[1] isa (Type{Type{T}} where T)` to `false`. 2) `Core.TypeofBottom isa (Type{Type{T}} where T)`, `Type{Type{Union{}}} <: (Type{Type{T}} where T)`, and `Type{Core.TypeofBottom} <: (Type{Type{T}} where T)` all return `false`. 3) Because `Box{Type{Union{}}}` and `Box{Core.TypeofBottom}` share the same type-cache slot, `Box{Type{Union{}}} <: (Box{Type{T}} where T)` and method dispatch on `Box{Type{Union{}}}(Union{})` succeed or fail with `MethodError` depending on which spelling was instantiated first in the session.",
+      "expected": "`Core.TypeofBottom == Type{Union{}}` must behave identically to `Type{Union{}}` in subtyping, `isa`, and `typeintersect`: `Box{Core.TypeofBottom} <: (Box{Type{T}} where T)` and `Type{Core.TypeofBottom} <: (Type{Type{T}} where T)` must be `true`, `typeintersect(Type{Type{T}} where T, Type{Core.TypeofBottom})` must include `Type{Union{}}`, and subtyping/dispatch must never depend on type-cache instantiation order.",
+      "suspected_root_cause": "Two symmetric omissions in `src/subtype.c`: (a) line 3255 handles `x == jl_typeofbottom_type && jl_is_typeeq(y)`, but lines 3280-3307 (`jl_is_typeeq(x) && jl_is_datatype(y)`) omit the reverse case `y == jl_typeofbottom_type`; during the reverse pass of `forall_exists_equal(Core.TypeofBottom, Type{T}, e)`, `Type{T}` with existential `T` bound to `Union{}` in `e` falls through to `subtype(jl_anytype_type, jl_typeofbottom_type)` -> `0`. (b) Line 6396 guards `intersect_type_type` with `if (param != PARAM_INVARIANT)`, so `intersect(Type{T}, Core.TypeofBottom, e, PARAM_INVARIANT)` falls through and returns `jl_bottom_type`.",
+      "contract_violated": "`typeintersect` value-soundness (`x isa A && x isa B => x isa typeintersect(A, B)`), `<:` congruence under `==`, and type-cache determinism.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7A newly discovered via type-system relational laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      },
+      "id": "BUG-459"
+    },
+    {
+      "wave": 7,
+      "wave_agent": "Wave 7A",
+      "title": "`Core.fieldtype` drops `Type{T}` (`TypeEq`) arms inside `Union` types as `Union{}`, returning unsound field types violated by `getfield`",
+      "component": "Runtime/Codegen",
+      "function": "Core.fieldtype (get_fieldtype)",
+      "severity": "high",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on AiNext.",
+      "locations": [
+        "src/builtins.c:1426-1427"
+      ],
+      "mwe": "U1 = Union{Type{Int}, NamedTuple{(:name,), Tuple{Int}}}\nInt isa U1                                   # true\ngetfield(Int, :name)                         # typename(Int64)::Core.TypeName\nfieldtype(U1, :name)                         # Int64\ngetfield(Int, :name) isa fieldtype(U1, :name) # false!\n\nU2 = Union{Type{Int}, Tuple{Float64}}\nInt isa U2                                   # true\nfieldtype(U2, 1)                             # Float64\ngetfield(Int, 1) isa fieldtype(U2, 1)        # false!",
+      "observed": "`fieldtype(Union{Type{Int}, NamedTuple{(:name,), Tuple{Int}}}, :name)` returns `Int64` and `fieldtype(Union{Type{Int}, Tuple{Float64}}, 1)` returns `Float64`, even though `Int` is an instance of both unions and `getfield(Int, :name)` / `getfield(Int, 1)` returns `typename(Int64)::Core.TypeName`, which is not an instance of the reported `fieldtype`.",
+      "expected": "For any `x isa T` where `getfield(x, f)` succeeds, `getfield(x, f) isa fieldtype(T, f)` must hold (or `fieldtype(T, f)` must throw if `T` does not have a well-defined field type).",
+      "suspected_root_cause": "In `src/builtins.c:1426-1427`, `get_fieldtype`'s `Union` branch replaces any `TypeEq` (`Type{T}`) arm with `jl_bottom_type` (`u[0] = jl_is_typeeq(a) ? jl_bottom_type : get_fieldtype(a, f, 0)`), silently discarding all fields of the `DataType`/`UnionAll`/`Union` instances inhabiting `Type{T}` instead of accounting for their field types or throwing.",
+      "contract_violated": "`fieldtype` soundness law: `x isa T && isdefined(x, f) => getfield(x, f) isa fieldtype(T, f)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7A newly discovered via fieldtype soundness law; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      },
+      "id": "BUG-460"
+    },
+    {
+      "wave": 7,
+      "wave_agent": "Wave 7A",
+      "title": "`Base.typejoin` peels `UnionAll` quantifiers before subtyping and tuple-vararg joins, returning unsound non-supertypes that exclude concrete runtime values",
+      "component": "Base.Reflection",
+      "function": "Base.typejoin",
+      "severity": "high",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on AiNext.",
+      "locations": [
+        "base/promotion.jl:63-66",
+        "base/promotion.jl:101-135"
+      ],
+      "mwe": "# 1. Concrete value (1.0, 1) excluded from typejoin(A, B):\nA = Tuple{T, S} where {T<:Number, S<:T}\nB = NTuple{N, T} where {N, T}\nJ = typejoin(A, B)         # => NTuple{N, T} where {N, T}\n(1.0, 1) isa A             # => true\n(1.0, 1) isa J             # => false!\nA <: J                     # => false! (and typejoin(B, A) === Tuple != J)\n\n# 2. Concrete value (Tuple{S} where Int<:S<:Int) excluded from typejoin(DataType, Type{Tuple{T}} where T):\nB2 = Type{Tuple{T}} where T\nJ2 = typejoin(DataType, B2) # => DataType\nx2 = Tuple{S} where Int<:S<:Int\nx2 isa B2                   # => true\nx2 isa J2                   # => false!\nB2 <: J2                    # => false!\n\n# 3. Empty-bound vararg tuple:\nB3 = Tuple{Vararg{T, 1}} where T<:Union{}\nB3 <: typejoin(Tuple{}, B3) # => false (typejoin returns Tuple{})",
+      "observed": "1) `typejoin(Tuple{T, S} where {T<:Number, S<:T}, NTuple{N, T} where {N, T})` returns `NTuple{N, T} where {N, T}`, which is not a supertype of the first argument and does not contain the concrete value `(1.0, 1)` (it is also non-commutative: `typejoin(B, A) === Tuple`). 2) `typejoin(DataType, Type{Tuple{T}} where T)` (and `Type{Ref{T}} where T`, `Core.TypeEgal{Int}`) returns `DataType`, excluding `Tuple{S} where Int<:S<:Int`. 3) `typejoin(Tuple{}, Tuple{Vararg{T, 1}} where T<:Union{})` returns `Tuple{}`, which is not a supertype of `B3`.",
+      "expected": "`typejoin(A, B)` must always satisfy `A <: typejoin(A, B)` and `B <: typejoin(A, B)` (and consequently every instance of `A` or `B` must be an instance of `typejoin(A, B)`).",
+      "suspected_root_cause": "`base/promotion.jl:63-66` recursively peels `UnionAll` quantifiers (`UnionAll(a.var, typejoin(a.body, b))`) and then tests `a <: b` on open bodies containing free `TypeVar`s. In `subtype`, free `TypeVar`s bypass diagonal concreteness rules (`Tuple{T, S} <: NTuple{N, U} where {N, U}` evaluates to `true` even though the closed `UnionAll` is not a subtype) and bypass `Type{Tuple{T}}` kind-mask checks (`Type{Tuple{T}} <: DataType` evaluates to `true`); wrapping the result in `UnionAll(var, res)` then discards the unused `var`. For `Tuple{Vararg{T, 1}} where T<:Union{}`, `tailjoin` widens free `TypeVar` `T` to `T.ub === Union{}` and collapses `Tuple{Vararg{Union{}}}` to `Tuple{}`.",
+      "contract_violated": "`typejoin` upper-bound soundness law: `A <: typejoin(A, B) && B <: typejoin(A, B)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7A newly discovered via typejoin upper-bound law; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      },
+      "id": "BUG-461"
+    },
+    {
+      "wave": 7,
+      "wave_agent": "Wave 7A",
+      "title": "Subtyping `<:` violates transitivity on `Type{Type} <: Type{Core.AnyType} <: Union{DataType, UnionAll}` due to mismatched `typeeq_kind_mask1` for `Type` vs `Core.AnyType`",
+      "component": "Runtime/Codegen",
+      "function": "jl_subtype / jl_type_intersection (typeeq_kind_mask1)",
+      "severity": "high",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on AiNext.",
+      "locations": [
+        "src/subtype.c:2722-2740"
+      ],
+      "mwe": "Type == Core.AnyType                                 # true\nType{Type} == Type{Core.AnyType}                     # true\nType{Type} <: Type{Core.AnyType}                     # true\nType{Core.AnyType} <: Union{DataType, UnionAll}      # true\nType{Type} <: Union{DataType, UnionAll}              # false! (violates <: transitivity)\ntypeintersect(Type{Core.AnyType}, Core.TypeEq)       # Union{}\ntypeintersect(Type{Type}, Core.TypeEq)               # Type{Type}",
+      "observed": "`Type{Type}` and `Type{Core.AnyType}` are equal (`==`) types, `Type{Type} <: Type{Core.AnyType}` is `true`, and `Type{Core.AnyType} <: Union{DataType, UnionAll}` is `true`, yet `Type{Type} <: Union{DataType, UnionAll}` is `false`. Likewise, `typeintersect(Type{Core.AnyType}, Core.TypeEq) === Union{}` whereas `typeintersect(Type{Type}, Core.TypeEq) === Type{Type}`.",
+      "expected": "Subtyping `<:` must be transitive (`A <: B && B <: C => A <: C`), and `==`-equal types (`Type{Type}` and `Type{Core.AnyType}`) must agree on `<:` and `typeintersect` emptiness.",
+      "suspected_root_cause": "In `src/subtype.c:2722-2731`, `typeeq_kind_mask1` analyzes `Type === (Type{T} where T)` by descending into its `TypeEq` body with `TypeVar` `T`, returning `TYPEEQ_KIND_TYPEEQ | TYPEEQ_KIND_DATATYPE` (yielding mask `TYPEEQ | DATATYPE | UNIONALL`), whereas `Core.AnyType` (`jl_anytype_type`) at line 2735 returns only `TYPEEQ_KIND_DATATYPE` (yielding mask `DATATYPE | UNIONALL`). Because `Type == Core.AnyType`, the two spellings denote the exact same `==`-class and cannot differ in kind cover.",
+      "contract_violated": "Subtyping preorder transitivity law: `(A <: B && B <: C) => A <: C`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7A newly discovered via subtyping transitivity law; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      },
+      "id": "BUG-462"
+    },
+    {
+      "wave": 7,
+      "wave_agent": "Wave 7A",
+      "title": "`Base.isconst(::Type, ...)` unconditionally returns `true` for abstract types (`Any`, `Real`, `AbstractVector`, `Core.AnyType`) and `Module`, and `false` for const fields of `Core.TypeEgal{T}`",
+      "component": "Base.Reflection",
+      "function": "Base.isconst(::Type, ::Union{Int, Symbol})",
+      "severity": "medium",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on AiNext (`isconst` is exported from Base).",
+      "locations": [
+        "base/runtime_internals.jl:542-559"
+      ],
+      "mwe": "mutable struct MutSub <: Real\n    x::Int\nend\nisconst(MutSub, :x)                    # false\nisconst(MutSub, 1)                     # false\nisconst(Real, :x)                      # true! (despite MutSub <: Real)\nisconst(Real, 1)                       # true!\nisconst(Any, :x)                       # true!\nisconst(Any, 1)                        # true!\nisconst(Core.AnyType, :super)          # true! (despite isconst(DataType, :super) === false)\nisconst(Module, :eval)                 # true!\nisconst(Core.TypeEgal{Int}, :name)     # false! (despite isconst(DataType, :name) === true)",
+      "observed": "`isconst(T, field)` returns `true` for every field name and integer index on every abstract `DataType` (`Any`, `Real`, `AbstractVector`, `Core.AnyType`) and on `Module`, even when concrete mutable subtypes have mutable fields (`MutSub <: Real`, `DataType <: Core.AnyType`) or module bindings are mutable. Conversely, `isconst(Core.TypeEgal{Int}, :name)` and `isconst(Core.TypeEgal{Union{Int, Float64}}, :a)` return `false` despite `DataType.:name` and `Union.:a` being const.",
+      "expected": "`isconst(T, f)` must return `false` for abstract types (unless all subtypes are known const) and `Module`, preserving monotonicity (`A <: B && isconst(B, f) => isconst(A, f)`), and should delegate `Core.TypeEgal{T}` to `typeof(T)`.",
+      "suspected_root_cause": "`base/runtime_internals.jl:552-555` checks `isa(t, DataType) || return false` followed immediately by `ismutabletype(t) || return true` without excluding `isabstracttype(t)` (where `ismutabletype` is `false` for all abstract `DataType`s) or `t === Module` (where `length(t.name.names) == 0` hits the out-of-bounds `return true` branch). `Core.TypeEgal` is not a `DataType`, so line 552 returns `false` unconditionally.",
+      "contract_violated": "`isconst` subtype-monotonicity law: `A <: B && isconst(B, f) => isconst(A, f)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7A newly discovered via isconst monotonicity law; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      },
+      "id": "BUG-463"
+    },
+    {
+      "wave": 7,
+      "wave_agent": "Wave 7A",
+      "title": "`Base.infer_return_type`, `infer_effects`, `infer_exception_type`, `return_types` on `Core.Builtin` and `code_typed` / `infer_return_type` on `Core.OpaqueClosure` crash with `FieldError(:parameters)` on `UnionAll` tuple signatures",
+      "component": "Base.Reflection",
+      "function": "Base._builtin_return_type / Base._builtin_effects / Base._builtin_exception_type / Base.get_oc_code_rt",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on AiNext.",
+      "locations": [
+        "base/reflection.jl:422",
+        "base/reflection.jl:544-563"
+      ],
+      "mwe": "Base.infer_return_type(isa, Tuple{T, Type{T}} where T)     # FieldError(:parameters)\nBase.infer_effects(typeof, Tuple{T} where T)               # FieldError(:parameters)\nBase.return_types(===, Tuple{T, T} where T)                # FieldError(:parameters)\nBase.infer_exception_type(getfield, Tuple{T, Symbol} where T) # FieldError(:parameters)\noc = Base.Experimental.@opaque (x) -> x + 1\ncode_typed(oc, Tuple{T} where T)                           # FieldError(:parameters)\nBase.infer_return_type(oc, Tuple{T} where T)               # FieldError(:parameters)",
+      "observed": "Calling `Base.infer_return_type`, `Base.infer_effects`, `Base.infer_exception_type`, or `Base.return_types` on any `Core.Builtin` (`isa`, `typeof`, `===`, `getfield`, `tuple`, `Core.apply_type`, `Core.sizeof`, `Core.fieldtype`) with a `UnionAll` tuple signature, or `code_typed` / `Base.infer_return_type` on a `Core.OpaqueClosure` with a `UnionAll` tuple signature, crashes with `FieldError: type UnionAll has no field parameters`.",
+      "expected": "Reflection functions accept any `Type{<:Tuple}` signature (including `UnionAll` tuple types like `Tuple{T} where T`), consistent with generic functions.",
+      "suspected_root_cause": "`base/reflection.jl:422` (`get_oc_code_rt`) and `base/reflection.jl:546,553` (`_builtin_return_type`, `_builtin_effects`) directly access `to_tuple_type(types).parameters` without calling `unwrap_unionall` (or widening/handling `UnionAll` binders).",
+      "contract_violated": "Reflection signature-totality law: `infer_*` / `return_types` / `code_typed` must accept valid `UnionAll` `Type{<:Tuple}` signatures uniformly across generic functions, `Core.Builtin`, and `Core.OpaqueClosure`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7A newly discovered via reflection API edge-case fuzzing; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      },
+      "id": "BUG-464"
+    },
+    {
+      "wave": 7,
+      "wave_agent": "Wave 7A",
+      "title": "`to_tuple_type` / `signature_type` crash reflection APIs with `TypeError` on `Union{Tuple{...}}` and `Union{}`, and hand-written `Core.kwcall` for `hasmethod` silently ignores unknown kwargs when `world` is passed",
+      "component": "Base.Reflection",
+      "function": "Base.to_tuple_type / Base.signature_type / Core.kwcall(::NamedTuple, ::typeof(hasmethod), ...)",
+      "severity": "medium",
+      "category": "api_inconsistency",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on AiNext (`hasmethod`, `methods`, `which`, `code_typed` are exported from Base).",
+      "locations": [
+        "base/runtime_internals.jl:1540-1567",
+        "base/reflection.jl:1126-1139"
+      ],
+      "mwe": "# 1. Valid Type{<:Tuple} Union and Union{} crash all reflection functions:\nU = Union{Tuple{Int, Int}, Tuple{Float64, Float64}}\nU <: Tuple && Union{} <: Tuple               # true\nhasmethod(+, U)                              # TypeError: expected DataType, got Type{Union{...}}\nmethods(+, U)                                # TypeError\nwhich(+, U)                                  # TypeError\ncode_typed(+, U)                             # TypeError\nhasmethod(+, Union{})                        # TypeError: expected DataType, got Type{Union{}}\n\n# 2. Hand-written Core.kwcall for hasmethod ignores unknown kwargs / throws FieldError:\nhasmethod(+, (Int, Int); world=Base.get_world_counter(), bogus=123) # => true (silently ignores bogus!)\nhasmethod(+, (Int, Int); bogus=123)          # => FieldError: type NamedTuple has no field `world`\nCore.kwcall(NamedTuple(), hasmethod, +, (Int, Int)) # => FieldError",
+      "observed": "1) `hasmethod`, `methods`, `which`, `code_typed`, `code_ircode`, `code_lowered`, `return_types`, `infer_return_type`, `infer_effects`, `infer_exception_type`, `method_instance`, and `method_instances` all throw an internal `TypeError: in typeassert, expected DataType, got Type{Union{...}}` (or `Type{Union{}}`) when given a `Union` of `Tuple` types or `Union{}` (both valid `Type{<:Tuple}`). 2) `hasmethod(f, t; world=..., bogus=123)` silently ignores any extra unknown keyword arguments and returns `true`, while `hasmethod(f, t; bogus=123)` throws `FieldError(:world)` instead of `MethodError`.",
+      "expected": "Reflection functions should either handle `Union` of `Tuple` types / `Union{}` cleanly (or raise a clean domain error rather than an internal `::DataType` `TypeError`), and `hasmethod` should reject unknown keyword arguments with `MethodError` like all standard Julia keyword functions.",
+      "suspected_root_cause": "`base/runtime_internals.jl:1546,1565` (`to_tuple_type`, `signature_type`) and `base/reflection.jl:1137` (`hasmethod`) unconditionally assert `unwrap_unionall(t)::DataType` after only checking `t <: Tuple`, which fails whenever `t` is a `Union` of tuples or `Union{}`. Separately, `base/reflection.jl:1126-1129` defines a manual `Core.kwcall(kwargs::NamedTuple, ::typeof(hasmethod), f, t)` that reads `kwargs.world::UInt` directly without validating keyword names or rejecting unknown/missing keys.",
+      "contract_violated": "Reflection `Type{<:Tuple}` domain contract and standard Julia keyword-argument validation contract.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7A newly discovered via reflection API edge-case fuzzing; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      },
+      "id": "BUG-465"
+    },
+    {
+      "id": "BUG-466",
+      "wave": 7,
+      "wave_agent": "Wave 7B",
+      "title": "`sroa_pass!` / `lift_leaves` (`is_getfield_captures`) fails to convert `def.args[2]` to `OldSSAValue`, causing silent runtime miscompilation and `InvalidIRError` compiler crash",
+      "component": "Compiler.SSAIR.SROA",
+      "function": "Compiler.lift_leaves / Compiler.sroa_pass!",
+      "severity": "critical",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified via public Julia API (`Base.Experimental.@opaque`, `code_typed`, normal function execution) on current `AiNext` with `@activate Compiler` and sysimage `Base.Compiler`.",
+      "locations": [
+        "Compiler/src/ssair/passes.jl:460-467"
+      ],
+      "mwe": "@inline make_oc(v::Int) = Base.Experimental.@opaque (x::Int) -> x + v\n\n# 1) Compiler crash (`Compiler.InvalidIRError` during type inference / `code_typed`):\nfunction oc_crash(n::Int)\n    oc1 = make_oc(100); c1 = oc1.captures; c1 isa Tuple{Int} || return -1\n    caps::Tuple{Int} = c1; s = 0\n    for i in 1:n\n        s += getfield(caps, 1)\n        oc2 = make_oc(i); c2 = oc2.captures\n        if c2 isa Tuple{Int}; caps = c2; end\n    end\n    return s\nend\ncode_typed(oc_crash, (Int,)) # throws Compiler.InvalidIRError!\n\n# 2) Silent runtime miscompilation (reads decoy closure capture 9999 instead of a = 7):\nfunction oc_miscompile(n::Int, a::Int, @nospecialize(x))\n    _ = x::Int  # canonicalize_typeassert! inserts PiNode, shifting new SSA ids by +1\n    oc_decoy = make_oc(9999)\n    oc_real = make_oc(a)\n    oc1 = make_oc(100); c1 = oc1.captures; c1 isa Tuple{Int} || return -1\n    caps::Tuple{Int} = c1; s = 0\n    for i in 1:n\n        s += getfield(caps, 1)\n        c2 = oc_real.captures\n        if c2 isa Tuple{Int}; caps = c2; end\n    end\n    return s + oc_decoy(0)\nend\noc_miscompile(3, 7, 1) # returns 30097 instead of 10113!",
+      "observed": "`code_typed(oc_crash, (Int,))` throws `Compiler.InvalidIRError()` inside `simple_walk` called from `lift_leaves` (and direct execution logs an internal compiler error). `oc_miscompile(3, 7, 1)` silently compiles `%35 = \u03c6 (#12 => 9999, #11 => %26)` and returns `30097` (`100 + 9999 + 9999 + 9999`) instead of `10113` (`100 + 7 + 7 + 9999`).",
+      "expected": "`code_typed(oc_crash, (Int,))` succeeds without error and `oc_miscompile(3, 7, 1)` returns `10113`.",
+      "suspected_root_cause": "In `Compiler/src/ssair/passes.jl:460-467`, when `lift_leaves` handles `is_getfield_captures(def, compact, \ud835\udd43\u2092)` for an uncompacted backedge leaf (`is_old(compact, leaf) == true`), `ocleaf = def.args[2]` is a raw `SSAValue` indexing the old IR (`compact.ir`), NOT the compacted IR (`compact.result`). Calling `simple_walk(compact, ocleaf)` without wrapping `ocleaf = OldSSAValue(ocleaf.id)` indexes `compact.result` at the old SSA id \u2014 either throwing `InvalidIRError` when out of bounds of `compact.result`, or aliasing an unrelated earlier `:new_opaque_closure` when `canonicalize_typeassert!` shifted compacted SSA indices. Line 466 also passes `leaf` instead of the resolved `ocleaf` (from `walk_to_def`) to `lift_arg!`.",
+      "contract_violated": "Optimization equivalence & crash-freedom law: `sroa_pass!` must preserve SSA namespace separation (`OldSSAValue` vs `SSAValue`), never crash on valid Julia code, and preserve runtime semantics.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7B newly discovered via SSAIR SROA audit and differential testing; not present in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-467",
+      "wave": 7,
+      "wave_agent": "Wave 7B",
+      "title": "`sroa_pass!` / `lift_leaves` checks `!isbitstype(ftyp)` on uninitialized `isbitsunion` fields of immutable structs, turning valid reads into `UndefRefError`",
+      "component": "Compiler.SSAIR.SROA",
+      "function": "Compiler.lift_leaves / Compiler.sroa_pass!",
+      "severity": "high",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified via public Julia API (`getfield`, `isdefined`, `code_typed`, normal function execution) on current `AiNext` with `@activate Compiler`.",
+      "locations": [
+        "Compiler/src/ssair/passes.jl:477-483"
+      ],
+      "mwe": "struct SUnionBits\n    y::Int\n    x::Union{Nothing, Missing}\n    SUnionBits(y::Int) = new(y)\nend\nf_arg(y::Int) = SUnionBits(y).x\nf_const() = SUnionBits(1).x\nisdefined(SUnionBits(1), :x)                                         # true\nf_const()                                                            # missing\nBase.invokelatest(getfield, Base.inferencebarrier(SUnionBits(1)), :x) # missing\nf_arg(1)                                                             # throws UndefRefError()!",
+      "observed": "`isdefined(SUnionBits(1), :x)` is `true`, and both constant-folded `f_const()` and dynamic `getfield` return `missing` without throwing. However, `f_arg(1)` is compiled by `sroa_pass!` to `$(Expr(:throw_undef_if_not, Symbol(\"##getfield##\"), false)); return nothing => Union{Missing, Nothing}` and throws `UndefRefError()`. The same divergence occurs for `Union{Int, Float64}` and `Union{Int, Nothing}` fields.",
+      "expected": "`f_arg(1)` must match unoptimized/dynamic execution and not throw `UndefRefError()` for an inline-allocated `isbitsunion` field where `isdefined` is `true`.",
+      "suspected_root_cause": "In `Compiler/src/ssair/passes.jl:477`, when a `:new` expression for an immutable struct omits trailing fields (`length(def.args) < 1+field`), `lift_leaves` checks `if !isbitstype(ftyp)` and assumes the field is a guaranteed `UndefRefError`. Inline-allocated `isbitsunion` fields (`Union{Nothing, Missing}`, `Union{Int, Float64}`, etc.) satisfy `!isbitstype(ftyp)` yet are stored inline (`!DataTypeFieldDesc(typ)[field].isptr` / `allocatedinline(ftyp)`) and are always defined.",
+      "contract_violated": "Optimization equivalence law: `f_arg(1)` (optimized SROA) must agree with `f_const()` and dynamic `getfield(SUnionBits(1), :x)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7B newly discovered via SROA differential testing; not present in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-468",
+      "wave": 7,
+      "wave_agent": "Wave 7B",
+      "title": "`new_expr_effect_flags` marks `%new(Core.apply_type(S, T), ...)` `IR_FLAGS_REMOVABLE` without ruling out free `TypeVar`s, causing ADCE to silently delete `TypeError`-throwing constructor calls",
+      "component": "Compiler.Optimize",
+      "function": "Compiler.new_expr_effect_flags / Compiler.adce_pass!",
+      "severity": "high",
+      "category": "miscompilation",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified via pure public Julia API (`struct`, `Vector{Any}`, `TypeVar`, normal execution, `code_typed`) on current `AiNext` with `@activate Compiler`.",
+      "locations": [
+        "Compiler/src/optimize.jl:389-430"
+      ],
+      "mwe": "struct BoxInt{T}\n    x::Int\nend\nfunction f(v::Vector{Any})\n    BoxInt{v[1]}(1)\n    return :ok\nend\ntv = TypeVar(:X)\nBoxInt{tv}(1)       # throws TypeError(:new, \"\", DataType, BoxInt{X})\nf(Any[tv])          # silently returns :ok!",
+      "observed": "`BoxInt{TypeVar(:X)}(1)` throws `TypeError(:new, \"\", DataType, BoxInt{X})` because `BoxInt{X}` is a non-concrete `DataType` with a free `TypeVar`. Inside `f(v::Vector{Any})`, `Core.apply_type(BoxInt, %16)` is inferred as `Type{BoxInt{_A}} where _A`, `new_expr_effect_flags` marks `%new` as `IR_FLAGS_REMOVABLE` (`+e, +n, +t`), and `adce_pass!` silently deletes `%new`, causing `f(Any[TypeVar(:X)])` (and `try BoxInt{v[1]}(1); :ok catch e; e end`) to silently return `:ok`.",
+      "expected": "`f(Any[TypeVar(:X)])` must throw `TypeError(:new, \"\", DataType, BoxInt{X})`, matching direct/unoptimized execution.",
+      "suspected_root_cause": "`new_expr_effect_flags` (`Compiler/src/optimize.jl:438-466`) in the `!isexact` branch accepts `is_new_type_datatype(atyp, Targ, src)` (which returns `true` for `Core.apply_type(BoxInt, x)`) and `isa(typ, DataType) && !isabstracttype(typ)`, without verifying that the runtime type argument has no free `TypeVar`s (i.e. is concrete). Because `Core.apply_type(BoxInt, TypeVar(:X))` succeeds and yields a `DataType` with a free `TypeVar` (`BoxInt{X}`), `%new` throws `TypeError` at runtime even when no field type references `T`.",
+      "contract_violated": "Effect & ADCE soundness law: a statement that can throw `TypeError` at runtime must never be marked `IR_FLAG_NOTHROW` / `IR_FLAGS_REMOVABLE` or deleted by ADCE.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7B newly discovered via optimizer effect-flag audit; not present in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-469",
+      "wave": 7,
+      "wave_agent": "Wave 7B",
+      "title": "`GetNativeEscapeCache` omits `is_nothrow(effects)` and `escape_invoke!` on `cache === true` omits `ThrownEscape`, marking thrown-and-caught globally escaped objects `NoEscape`",
+      "component": "Compiler.EscapeAnalysis",
+      "function": "Compiler.GetNativeEscapeCache / Compiler.EscapeAnalysis.escape_invoke!",
+      "severity": "high",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified via `Compiler.EscapeAnalysis.analyze_escapes` with `Compiler.get_escape_cache(Compiler.NativeInterpreter())` on a normal public Julia function on `AiNext` with `@activate Compiler`.",
+      "locations": [
+        "Compiler/src/optimize.jl:775-788",
+        "Compiler/src/ssair/EscapeAnalysis.jl:933-948"
+      ],
+      "mwe": "using InteractiveUtils, Compiler; @activate Compiler\nmutable struct MBox; x::Int; end\nconst G = Ref{Any}(nothing)\n@noinline throw_box(b::MBox, c::Bool) = (c && throw(b); 1)\ntry throw_box(MBox(0), true) catch end  # warm cache\nfunction f(c::Bool)\n    b = MBox(42)\n    try; throw_box(b, c); catch e; G[] = e; end\n    return nothing\nend\ninterp = Compiler.NativeInterpreter()\nir, _ = only(Base.code_ircode(f, (Bool,)))\nest = Compiler.EscapeAnalysis.analyze_escapes(ir, 2, Compiler.optimizer_lattice(interp), Compiler.get_escape_cache(interp))\n# est[SSAValue(1)] has has_no_escape == true, has_thrown_escape == false, has_all_escape == false!\n# Yet f(true) stores `b` into global `G[]` (`G[] === MBox(42)`)!",
+      "observed": "`throw_box(b::MBox, c::Bool)` has effects `(+c,+e,+re,!n,+t,+s,+m,+u,+o,+r)`. Because `is_effect_free && is_inaccessiblememonly` holds, `GetNativeEscapeCache` returns `true` without checking `is_nothrow`, and `escape_invoke!` returns without adding `ThrownEscape(pc)`. Consequently `analyze_escapes` reports `has_no_escape == true`, `has_thrown_escape == false`, and `has_all_escape == false` for `b`, even though `f(true)` throws `b`, catches it, and stores `b` into global `G[]`.",
+      "expected": "`b` must have `has_thrown_escape == true` and (inside `try/catch`) `has_all_escape == true` (`has_no_escape == false`).",
+      "suspected_root_cause": "`GetNativeEscapeCache` (`Compiler/src/optimize.jl:784`) returns `true` whenever `is_effect_free(effects) && is_inaccessiblememonly(effects)` without requiring `is_nothrow(effects)` (or alternatively `escape_invoke!` at `Compiler/src/ssair/EscapeAnalysis.jl:933-948` fails to add `ThrownEscape(pc)` when `!is_nothrow(ir, pc)` in the `cache === true` fast path).",
+      "contract_violated": "EscapeAnalysis soundness law: any local allocation that escapes via an exception to a `catch` handler / global reference must never have `has_no_escape == true`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7B newly discovered via EscapeAnalysis interprocedural cache audit; not present in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-470",
+      "wave": 7,
+      "wave_agent": "Wave 7B",
+      "title": "`EscapeAnalysis.analyze_escapes` ignores `EnterNode.scope`, marking `Base.Scope` objects installed by `ScopedValues.@with` as `NoEscape` even when captured globally via `Core.current_scope()`",
+      "component": "Compiler.EscapeAnalysis",
+      "function": "Compiler.EscapeAnalysis.analyze_escapes",
+      "severity": "high",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified via `Compiler.EscapeAnalysis.analyze_escapes` on a normal public `Base.ScopedValues.@with` function on `AiNext` with `@activate Compiler` (distinct from BUG-052 in `foreach_ssavalue_use`, which is already fixed on `AiNext`).",
+      "locations": [
+        "Compiler/src/ssair/EscapeAnalysis.jl:653-655"
+      ],
+      "mwe": "using InteractiveUtils, Compiler; @activate Compiler\nconst SV = Base.ScopedValues.ScopedValue{Int}(0)\nconst G = Ref{Any}(nothing)\n@noinline steal_scope() = (G[] = Core.current_scope(); nothing)\nfunction f()\n    Base.ScopedValues.@with SV => 42 begin\n        steal_scope()\n    end\n    return nothing\nend\nir, _ = only(Base.code_ircode(f, ()))\nest = Compiler.EscapeAnalysis.analyze_escapes(ir, 1, Compiler.optimizer_lattice(Compiler.NativeInterpreter()), _ -> false)\n# Every `%new(Base.Scope, ...)` passed into `EnterNode.scope` has `has_no_escape == true`,\n# `Analyzed == false`, and empty `Liveness == BitSet()`, yet `f()` stores that exact `Base.Scope` into `G[]`!",
+      "observed": "`EscapeAnalysis.analyze_escapes` reports `has_no_escape == true` (with `Analyzed == false` and `Liveness == BitSet()`) for the `%new(Base.Scope, ...)` allocations passed to `enter #catch with scope %16`, even though `steal_scope()` reads `Core.current_scope()` and stores that exact `Base.Scope` object into global `G[]`.",
+      "expected": "When `isdefined(stmt, :scope)` on an `EnterNode`, `EscapeAnalysis.analyze_escapes` must escape `stmt.scope` (conservatively `AllEscape` / `\u22a4` unless proven no callee or `Core.current_scope()` reads it).",
+      "suspected_root_cause": "`Compiler/src/ssair/EscapeAnalysis.jl:653-655` unconditionally skips `EnterNode` (`elseif isa(stmt, EnterNode); continue`), completely omitting `if isdefined(stmt, :scope); add_escape_change!(astate, stmt.scope, \u22a4); add_liveness_change!(astate, stmt.scope, pc); end`.",
+      "contract_violated": "EscapeAnalysis soundness law: any allocated object installed on the task's dynamic scope stack and retrievable via `Core.current_scope()` must not be reported `has_no_escape == true` with empty `Liveness`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7B newly discovered via EscapeAnalysis audit of ScopedValues/EnterNode.scope; distinct from BUG-052 (which was in utilities.jl:foreach_ssavalue_use and already merged via PR #66367).",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-471",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`startswith`, `endswith`, `chopprefix`, `chopsuffix`, and `eachmatch` with `Regex` jump across invalid UTF-8 bytes due to PCRE2 `MATCH_INVALID_UTF` + `ANCHORED`/`ENDANCHORED` segment matching",
+      "component": "Base.Regex",
+      "function": "Base.startswith(::AbstractString, ::Regex) / Base.endswith(::AbstractString, ::Regex) / Base.chopprefix(::AbstractString, ::Regex) / Base.chopsuffix(::AbstractString, ::Regex) / Base.eachmatch(::Regex, ::AbstractString)",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/regex.jl:343-396",
+        "base/regex.jl:740-750"
+      ],
+      "mwe": "startswith(\"hello\\x80world\", r\"world\") # true (expected false!)\nendswith(\"world\\x80hello\", r\"world\")   # true (expected false!)\nchopprefix(\"hello\\x80world\", r\"world\") # \"\\x80world\" (chops \"hello\"!)\nchopsuffix(\"world\\x80hello\", r\"world\") # \"\" (deletes entire string!)\nchopprefix(\"\u03b1\\x80b\", r\"b\")             # StringIndexError(\"\u03b1\\x80b\", 2)\n(length(collect(eachmatch(r\"\", \"a\\x80a\"))), length(findall(r\"\", \"a\\x80a\"))) # (3, 4)",
+      "observed": "`startswith(\"hello\\x80world\", r\"world\")` returns `true` (while `occursin(r\"^world\", \"hello\\x80world\")` and `startswith(\"hello\\x80world\", \"world\")` return `false`); `endswith(\"world\\x80hello\", r\"world\")` returns `true` (while `occursin(r\"world$\", ...)` returns `false`); `chopprefix(\"hello\\x80world\", r\"world\")` returns `\"\\x80world\"` and `chopprefix(\"\u03b1\\x80b\", r\"b\")` crashes with `StringIndexError(\"\u03b1\\x80b\", 2)`; `chopsuffix(\"world\\x80hello\", r\"world\")` returns `\"\"`; `eachmatch(r\"\", \"a\\x80a\")` skips byte offset 2 and returns only 3 matches (offsets 1, 3, 4) instead of 4 like `findall`, `count`, and `replace`.",
+      "expected": "`startswith(s, r)` matches only at byte 1 (`m.offset == 1`), `endswith(s, r)` matches only ending at `ncodeunits(s)`, `chopprefix`/`chopsuffix` never chop non-prefix/non-suffix matches or crash on valid indices, and `eachmatch(r, s)` yields the same match offsets as `findall(r, s)`.",
+      "suspected_root_cause": "Julia compiles regexes with `PCRE.MATCH_INVALID_UTF`. In PCRE2's `MATCH_INVALID_UTF` mode, `PCRE.ANCHORED` and `PCRE.ENDANCHORED` apply to each valid UTF-8 segment separated by invalid bytes rather than only to byte 0 / end of subject. `startswith`/`endswith` pass `PCRE.ANCHORED`/`PCRE.ENDANCHORED` to `PCRE.exec_r` without checking match start/end offsets; `chopprefix`/`chopsuffix` assume the match starts at 1 / ends at end; and `iterate(::RegexMatchIterator)` uses `PCRE.ANCHORED | PCRE.NOTEMPTY_ATSTART` at offset 1, which jumps over `\\x80` to match `\"\"` at offset 3.",
+      "contract_violated": "Regex anchor equivalence & iterator consistency laws: `startswith(s, r) == occursin(Regex(\"\\\\A(?:\" * r.pattern * \")\"), s)`, `endswith(s, r) == occursin(Regex(\"(?:\" * r.pattern * \")\\\\z\"), s)`, and `length(collect(eachmatch(r, s))) == length(findall(r, s))`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via Regex relational laws; distinct from BUG-030 (ASCII-mode regex on valid UTF-8).",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-472",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`findfirst`/`findlast`/`findnext`/`findprev`/`occursin`/`split`/`replace` on `DenseUTF8String` match raw byte sequences across UTF-8 character boundaries, returning invalid indices and corrupting valid UTF-8 strings",
+      "component": "Base.Strings",
+      "function": "Base._searchindex(::DenseUTF8String, ::DenseUTF8String, ::Integer) / Base._rsearchindex(::DenseUTF8String, ::DenseUTF8String, ::Integer)",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/search.jl:393-401",
+        "base/strings/search.jl:721-735"
+      ],
+      "mwe": "using Test: GenericString\ns = \"\u03b1\u03b2\"; t = \"\\xb1\\xce\"\nfindfirst(t, s)                    # 2:3 (invalid index!)\ntry s[findfirst(t, s)] catch e; e end # StringIndexError(\"\u03b1\u03b2\", 2)\n(occursin(t, s), occursin(GenericString(t), s)) # (true, false)\nsplit(s, t)                        # [\"\u03b1\", \"\"] (drops '\u03b2'!)\nreplace(s, t => \"X\")               # \"\\xceX\" (corrupts valid UTF-8 and drops 0xb2!)\ns2 = \"a\u03b1\"; t2 = \"a\\xce\"\nr2 = findfirst(t2, s2)             # 1:2\n(s2[r2], s2[r2] == t2, replace(s2, t2 => \"X\")) # (\"a\u03b1\", false, \"X\")",
+      "observed": "For valid UTF-8 `s = \"\u03b1\u03b2\"` (bytes `[0xce, 0xb1, 0xce, 0xb2]`) and invalid 2-byte `t = \"\\xb1\\xce\"`, `findfirst(t, s)` and `findlast(t, s)` return `2:3` where index 2 is invalid (`s[2:3]` throws `StringIndexError`), `occursin(t, s)` returns `true` (disagreeing with `GenericString` which returns `false`), `split(s, t)` returns `[\"\u03b1\", \"\"]` silently dropping `'\u03b2'` (violating `join(split(s, t), t) == s`), and `replace(s, t => \"X\")` returns invalid UTF-8 `\"\\xceX\"`. Similarly for `s2 = \"a\u03b1\"` and `t2 = \"a\\xce\"`, `findfirst(t2, s2)` returns `1:2` with `s2[1:2] == \"a\u03b1\" != t2`, and `replace(s2, t2 => \"X\")` returns `\"X\"` swallowing `'\u03b1'`.",
+      "expected": "String search on `DenseUTF8String` only matches on valid character boundaries of `s` (matching `GenericString` semantics and preserving `s[findfirst(t, s)] == t` and `join(split(s, t), t) == s`).",
+      "suspected_root_cause": "`_searchindex(s::DenseUTF8String, t::DenseUTF8String, i)` and `_rsearchindex(s::DenseUTF8String, t::DenseUTF8String, i)` delegate multi-codeunit needles directly to raw byte search `_searchindex(codeunits(s), codeunits(t), i)` without verifying that both the match start `idx` and the byte immediately after the match `idx + ncodeunits(t)` lie on valid character boundaries of `s` (unlike `startswith`/`endswith` which explicitly check `nextind`/`thisind`).",
+      "contract_violated": "String search & split/join laws: `s[findfirst(t, s)] == t`, `occursin(t, s) == occursin(GenericString(t), s)`, and `join(split(s, t), t) == s`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via String vs GenericString differential laws.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-473",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`findprev` for multi-codeunit `DenseUTF8String` and multi-byte `AbstractVector{UInt8}` omits upper-bound and `StringIndexError` checks, disagreeing with single-char `findprev` and `GenericString`",
+      "component": "Base.Strings",
+      "function": "Base._rsearchindex(::DenseUTF8String, ::DenseUTF8String, ::Integer) / Base._rsearchindex(::AbstractVector{<:Union{Int8,UInt8}}, ::AbstractVector{<:Union{Int8,UInt8}}, ::Integer)",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/search.jl:721-796"
+      ],
+      "mwe": "using Test: GenericString\nfindprev(\"ab\", \"ababa\", 100)                 # 3:4 (no BoundsError!)\nfindprev(\"ab\", \"ababa\", 6)                   # 3:4 (vs nothing for \"a\" and GenericString)\nfindprev(\"a\", \"ababa\", 6)                    # nothing\nfindprev(\"ab\", GenericString(\"ababa\"), 6)    # nothing\nfindprev(\"ab\", \"\u03b1ab\", 2)                     # nothing (no StringIndexError!)\nfindprev(UInt8[1, 2], UInt8[1, 2, 3], 100)   # 1:2 (vs BoundsError for UInt8[1])",
+      "observed": "`findprev(\"ab\", \"ababa\", 100)` silently returns `3:4` instead of throwing `BoundsError`; `findprev(\"ab\", \"ababa\", 6)` (at `ncodeunits + 1`) returns `3:4` whereas `findprev(\"a\", \"ababa\", 6)` and `findprev(\"ab\", GenericString(\"ababa\"), 6)` return `nothing`; `findprev(\"ab\", \"\u03b1ab\", 2)` silently accepts invalid UTF-8 index 2 whereas `GenericString` throws `StringIndexError`; and `findprev(UInt8[1, 2], UInt8[1, 2, 3], 100)` returns `1:2` instead of throwing `BoundsError`.",
+      "expected": "`findprev` enforces consistent `0 <= i <= ncodeunits(s) + 1` bounds, returns `nothing` at `i == ncodeunits(s) + 1`, and throws `StringIndexError` on invalid UTF-8 indices across `String`, `SubString`, and `GenericString` (and throws `BoundsError` on `i > lastindex(A)` for byte vectors).",
+      "suspected_root_cause": "`_rsearchindex(s::AbstractVector{<:Union{Int8,UInt8}}, t, _k)` only checks `k < 0` and clamps `i = min(k - n + 1, w + 1)` without checking `k > m`. `_rsearchindex(s::DenseUTF8String, t::DenseUTF8String, i)` calls `nextind(s, i) - 1` (which accepts mid-character indices without throwing `StringIndexError`) and passes `i > ncodeunits(s)` straight through without checking `i == ncodeunits(s) + 1` or `i > ncodeunits(s) + 1`.",
+      "contract_violated": "String type equivalence law: `findprev(pat, s, i)` must agree across `String`, `SubString`, `GenericString`, and single- vs multi-codeunit patterns.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via String vs GenericString differential laws.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-474",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`chopprefix(s, prefix::Regex)` crashes with `StringIndexError` on multibyte UTF-8 and chops the wrong prefix when `prefix` uses `\\K`",
+      "component": "Base.Regex",
+      "function": "Base.chopprefix(::AbstractString, ::Regex)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/regex.jl:384-388"
+      ],
+      "mwe": "chopprefix(\"\u03b1b\", r\"\u03b1\\Kb\") # StringIndexError: invalid index [2], valid nearby indices [1]=>'\u03b1', [3]=>'b'\nchopprefix(\"abc\", r\"a\\Kb\") # returns \"bc\" (chops \"a\", leaving \"b\"!)",
+      "observed": "`chopprefix(\"\u03b1b\", r\"\u03b1\\Kb\")` throws `StringIndexError(\"\u03b1b\", 2)` on a valid UTF-8 string and valid regex, and `chopprefix(\"abc\", r\"a\\Kb\")` returns `\"bc\"` (slicing at byte 2 instead of byte 3).",
+      "expected": "`chopprefix(s, prefix::Regex)` slices after the end of the matched prefix (`m.offset + ncodeunits(m.match)`), returning `\"\"` for `chopprefix(\"\u03b1b\", r\"\u03b1\\Kb\")` and `\"c\"` for `chopprefix(\"abc\", r\"a\\Kb\")` without throwing `StringIndexError`.",
+      "suspected_root_cause": "`base/regex.jl:387` computes `SubString(s, ncodeunits(m.match) + 1)` assuming `m.offset == 1`, which is false when the regex contains PCRE's `\\K` match-start reset (where `m.offset > 1`), causing `ncodeunits(m.match) + 1` to land at the wrong offset or mid-codepoint.",
+      "contract_violated": "`chopprefix(s, r)` totality & post-match slicing invariant on valid UTF-8 `String` and valid `Regex`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via Regex relational laws.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-475",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`^(r::Regex, n::Integer)` silently produces a bogus literal regex `r\"(?:...){-k}\"` for negative runtime `n` instead of throwing `DomainError`/`ArgumentError`",
+      "component": "Base.Regex",
+      "function": "Base.^(::Regex, ::Integer)",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/regex.jl:927"
+      ],
+      "mwe": "n = -1\nr = r\"a\"^n             # r\"(?:a){-1}\"\noccursin(r, \"a{-1}\")  # true!\nmatch(r, \"a{-1}\")     # RegexMatch(\"a{-1}\")",
+      "observed": "Evaluating `r\"a\"^n` with runtime `n = -1` silently returns `r\"(?:a){-1}\"`, which PCRE compiles as a literal match for `\"a{-1}\"` (`occursin(r\"a\"^n, \"a{-1}\") == true`), while literal `r\"a\"^-1` throws `MethodError(inv, (r\"a\",))`.",
+      "expected": "Repeating a `Regex` a negative number of times throws `DomainError` or `ArgumentError` (matching `\"a\"^(-1)`), rather than silently compiling a regex matching literal `\"{-1}\"`.",
+      "suspected_root_cause": "`base/regex.jl:927` defines `^(r::Regex, i::Integer) = Regex(string(\"(?:\", r.pattern, \"){$i}\"), r.compile_options, r.match_options)` without validating `i >= 0`; in PCRE, `{-1}` is not a valid quantifier and falls back to literal characters.",
+      "contract_violated": "Regex repetition precondition law: `r^n` must reject `n < 0` rather than silently producing an unrelated literal pattern.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via Regex algebra audit.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-476",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`match`, `chopprefix`, and `chopsuffix` with `Regex` crash with `MethodError(Base._annotatedmatch, ...)` on `AnnotatedString{SubString{String}}`",
+      "component": "Base.Regex",
+      "function": "Base._annotatedmatch(::RegexMatch{S}, ::AnnotatedString{S}) / Base.match(::Regex, ::AnnotatedString)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/regex.jl:456-477"
+      ],
+      "mwe": "s = Base.AnnotatedString(SubString(\"abcdef\", 4, 6))\nmatch(r\"d\", s)       # MethodError: no method matching _annotatedmatch(::RegexMatch{String}, ::AnnotatedString{SubString{String}})\nchopprefix(s, r\"d\")  # MethodError\nchopsuffix(s, r\"f\")  # MethodError",
+      "observed": "`match(r\"d\", Base.AnnotatedString(SubString(\"abcdef\", 4, 6)))`, as well as `chopprefix` and `chopsuffix`, crash with `MethodError(Base._annotatedmatch, (RegexMatch(\"d\"), AnnotatedString{SubString{String}}(\"def\", [])))`.",
+      "expected": "`match`, `chopprefix`, and `chopsuffix` work identically on `AnnotatedString{SubString{String}}` and `AnnotatedString{String}`.",
+      "suspected_root_cause": "`match(re, str.string)` for `SubString{String}` returns `RegexMatch{String}` (not `RegexMatch{SubString{String}}`), failing the same-`S` constraint in `_annotatedmatch(m::RegexMatch{S}, str::AnnotatedString{S})`. Furthermore, `_annotatedmatch` slices `raw_substring(str, m.match.offset + 1, m.match.ncodeunits)` without subtracting `str.string.offset`, which would double-offset and read out-of-bounds under `@inbounds` if the signature alone were widened.",
+      "contract_violated": "Regex `AnnotatedString` wrapper equivalence law: `String(match(r, AnnotatedString(ss)).match) == String(match(r, ss).match)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered; distinct from BUG-453 (`replace` on `AnnotatedString{GenericString}`).",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-477",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`Base.AnnotatedChar` omits `isvalid` and `ismalformed`, crashing `isvalid`, `Unicode.graphemes`, and `titlecase` with `InvalidCharError` on invalid UTF-8 `AnnotatedString`s",
+      "component": "Base.Strings",
+      "function": "Base.isvalid(::Base.AnnotatedChar) / Base.ismalformed(::Base.AnnotatedChar)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/annotated.jl:220-240",
+        "base/strings/unicode.jl:58",
+        "base/strings/unicode.jl:838-845"
+      ],
+      "mwe": "using Unicode\nisvalid(Base.AnnotatedChar('\\x80'))                     # throws InvalidCharError('\\x80') instead of false\ncollect(graphemes(Base.AnnotatedString(\"a\\x80b\")))      # throws InvalidCharError('\\x80')\ntitlecase(Base.AnnotatedString(\"a\\x80b\"))               # throws InvalidCharError('\\x80')",
+      "observed": "`isvalid(Base.AnnotatedChar('\\x80'))` throws `Base.InvalidCharError{Char}('\\x80')` instead of returning `false`, and `Unicode.graphemes(Base.AnnotatedString(\"a\\x80b\"))` (`collect`, `length`, and `graphemes(s, 1:2)`) as well as `titlecase(Base.AnnotatedString(\"a\\x80b\"))` crash with `InvalidCharError`, whereas on `String(\"a\\x80b\")` they succeed.",
+      "expected": "`isvalid(AnnotatedChar(c)) == isvalid(c)` (returning `false` without throwing), `ismalformed(AnnotatedChar(c)) == ismalformed(c)`, and `graphemes`/`titlecase` handle invalid UTF-8 in `AnnotatedString` consistently with `String`.",
+      "suspected_root_cause": "`Base.AnnotatedChar` does not forward `isvalid`, `ismalformed`, or `isoverlong` to `c.char`. Consequently `isvalid(::AnnotatedChar)` falls back to `c <= '\\U10ffff'` which calls `UInt32(c.char)` and throws `InvalidCharError`, and `ismalformed(::AnnotatedChar)` returns `false`, causing `isgraphemebreak!` to pass the malformed `AnnotatedChar` to `ccall(:utf8proc_grapheme_break_stateful, ..., (UInt32, UInt32, ...))`.",
+      "contract_violated": "`AbstractChar` / `AbstractString` wrapper equivalence laws: `isvalid(AnnotatedChar(c)) == isvalid(c)` and `String.(collect(graphemes(AnnotatedString(s)))) == String.(collect(graphemes(s)))`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via Strings/Unicode differential laws.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-478",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "Multi-pattern `replace` silently drops zero-width matches immediately following a non-empty match and drops non-empty matches immediately following a zero-width match",
+      "component": "Base.Strings",
+      "function": "Base._replace_once",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/util.jl:1066-1097"
+      ],
+      "mwe": "replace(\"a\\nb\", \"a\" => \"X\", r\"$\"m => \"!\")              # \"X\\nb!\" (expected \"X!\\nb!\")\nreplace(\"abc\", \"a\" => \"X\", r\"(?=b)\" => \"|\", \"c\" => \"Z\") # \"XbZ\" (dropped r\"(?=b)\"!)\nreplace(\"ab\", r\"(?=b)\" => \"|\", \"b\" => \"Y\")              # \"a|b\" (dropped \"b\" => \"Y\"!)",
+      "observed": "In `replace(\"a\\nb\", \"a\" => \"X\", r\"$\"m => \"!\")`, the end-of-line match after `'a'` is silently dropped, yielding `\"X\\nb!\"` instead of `\"X!\\nb!\"`. In `replace(\"abc\", \"a\" => \"X\", r\"(?=b)\" => \"|\", \"c\" => \"Z\")`, `r\"(?=b)\"` is dropped (`\"XbZ\"`). In `replace(\"ab\", r\"(?=b)\" => \"|\", \"b\" => \"Y\")`, `\"b\" => \"Y\"` is dropped (`\"a|b\"`).",
+      "expected": "Zero-width matches at boundary `j` immediately after a non-empty match ending before `j` are applied, and non-empty matches starting at `j` after a zero-width match at `j` are not skipped.",
+      "suspected_root_cause": "In `base/strings/util.jl:1072`, `_replace_once` guards emission with `if i == start || i <= k`. For any zero-width match `r = j:(j-1)` (so `k = j - 1`), once a prior match has advanced `i > start`, `i <= k` (`j <= j - 1`) is false and the match is silently skipped. Conversely, lines 1079-1082 set `k = nextind(str, j)` after a zero-width match and re-search all patterns with `first(r) < k`, which discards any non-empty match starting at `j`.",
+      "contract_violated": "Multi-pattern `replace` single-pass leftmost-match specification.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via multi-pattern `replace` audit.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-479",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`startswith(io::IO, ...)` throws `EOFError` on empty streams for `Char`/`Chars` (leaving `io` marked) and matches partial UTF-8 bytes for `String`",
+      "component": "Base.Strings",
+      "function": "Base.startswith(::IO, ::Base.Chars) / Base.startswith(::IO, ::UTF8String)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/util.jl:91-104"
+      ],
+      "mwe": "io = IOBuffer(\"\")\ntry startswith(io, 'a') catch e; (e, ismarked(io)) end # (EOFError(), true)\n(startswith(IOBuffer(\"\u03b1\"), \"\\xce\"), startswith(\"\u03b1\", \"\\xce\")) # (true, false)",
+      "observed": "`startswith(IOBuffer(\"\"), 'a')` and `startswith(IOBuffer(\"\"), ('a', 'b'))` throw `EOFError()` and leave `io` marked instead of returning `false` (whereas `startswith(IOBuffer(\"\"), \"a\")` and `startswith(\"\", 'a')` return `false`). Additionally, `startswith(IOBuffer(\"\u03b1\"), \"\\xce\")` returns `true` by matching the first byte of `'\u03b1'`, disagreeing with `startswith(\"\u03b1\", \"\\xce\") == false`.",
+      "expected": "`startswith(IOBuffer(s), prefix) == startswith(s, prefix)` for all strings `s` (including `\"\"`) and prefixes (`Char`, `Chars`, `AbstractString`), leaving `io` unmarked and at its original position.",
+      "suspected_root_cause": "`startswith(io::IO, prefix::Base.Chars)` calls `mark(io); c = read(io, Char); reset(io)` without checking `eof(io)` (or using `try...finally` to `reset(io)`). `startswith(io::IO, prefix::UTF8String)` compares raw `read(io, ncodeunits(prefix)) == codeunits(prefix)` without checking that the next byte in `io` is not a UTF-8 continuation byte.",
+      "contract_violated": "Stream-string homomorphism law: `startswith(IOBuffer(s), p) == startswith(s, p)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via `startswith` relational audit.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-480",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`hex2bytes` throws `InexactError`/`InvalidCharError` instead of `ArgumentError` on non-ASCII `SubString`/char iterables, and `bytes2hex(itr)` crashes with `MethodError(length, ...)` on `SizeUnknown` byte iterators",
+      "component": "Base.Strings",
+      "function": "Base.hex2bytes / Base.number_from_hex / Base.bytes2hex",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/strings/util.jl:1285-1335"
+      ],
+      "mwe": "hex2bytes(SubString(\"\u03b1\u03b2\"))                                # InexactError(:trunc, (UInt8, 0x000003b1)) vs ArgumentError for hex2bytes(\"\u03b1\u03b2\")\nhex2bytes(SubString(\"a\\x80\"))                             # InvalidCharError('\\x80')\nbytes2hex(Iterators.filter(>(0x00), UInt8[0x00, 0xab, 0xcd])) # MethodError(length, ...), while sprint(bytes2hex, ...) == \"abcd\"",
+      "observed": "`hex2bytes(SubString(\"\u03b1\u03b2\"))` and `hex2bytes(['\u03b1', '\u03b2'])` throw `InexactError`, and `hex2bytes(SubString(\"a\\x80\"))` throws `InvalidCharError`, whereas `hex2bytes(\"\u03b1\u03b2\")` throws `ArgumentError`. `bytes2hex(Iterators.filter(>(0x00), UInt8[0x00, 0xab, 0xcd]))` throws `MethodError(length, ...)` even though `sprint(bytes2hex, itr)` succeeds and returns `\"abcd\"`.",
+      "expected": "`hex2bytes(SubString(s))` throws `ArgumentError` consistently with `hex2bytes(s)` on non-hex characters, and `bytes2hex(itr)` handles arbitrary `SizeUnknown` iterators producing `UInt8` consistently with `bytes2hex(io, itr)`.",
+      "suspected_root_cause": "`number_from_hex(c::Char)` calls `UInt8(c)` directly without checking `isascii(c)`, throwing `InexactError` for codepoints > 0xff and `InvalidCharError` for malformed UTF-8 `Char`s (only `hex2bytes!(dest, s::String)` pre-checks `sizeof(s) != length(s)`). `bytes2hex(itr)` unconditionally calls `Base._string_n(2 * length(itr))` without checking `IteratorSize(itr)`.",
+      "contract_violated": "`String` vs `SubString` equivalence for `hex2bytes`, and `bytes2hex(itr) == sprint(bytes2hex, itr)` equivalence.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via Base.Strings relational laws.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-481",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`tryparse`/`parse` for `Bool` rejects leading whitespace on `\" 1\"`/`\" 0\"` (breaking `Complex{Bool}`), `Complex{Bool}` misparses `\"true+falseim\"` as scientific notation `e+`, and `Complex` fails `string` roundtrip on `Inf*im`/`NaN*im`/`ComplexF32`/`ComplexF16` while accepting double signs `\"1--2im\"`",
+      "component": "Base.Parse",
+      "function": "Base.tryparse_internal(::Type{Bool}, ...) / Base.tryparse_internal(::Type{Complex{T}}, ...)",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/parse.jl:204-230",
+        "base/parse.jl:290-339"
+      ],
+      "mwe": "(tryparse(Bool, \"1 \"), tryparse(Bool, \" 1\"))                                # (true, nothing)\n(tryparse(Complex{Bool}, \"1+0im\"), tryparse(Complex{Bool}, \"1 + 0im\"))      # (Complex(true,false), nothing)\n(tryparse(Complex{Bool}, \"true+falseim\"), tryparse(Complex{Bool}, \"true + falseim\")) # (nothing, Complex(true,false))\ntryparse(ComplexF64, string(1.0 + Inf*im))                                  # nothing (\"1.0 + Inf*im\")\ntryparse(ComplexF32, string(1.5f0 + 2.5f0im))                               # nothing (\"1.5f0 + 2.5f0im\")\nparse(Complex{Int}, \"1--2im\")                                               # 1 + 2im",
+      "observed": "`tryparse(Bool, \"1 \")` returns `true` and `tryparse(Bool, \" true \")` returns `true`, but `tryparse(Bool, \" 1\")` and `tryparse(Bool, \" 0\")` return `nothing`; this also breaks `tryparse(Complex{Bool}, \"1 + 0im\") === nothing`. `tryparse(Complex{Bool}, \"true+falseim\")` returns `nothing` while `\"true + falseim\"` succeeds. `parse(ComplexF64, string(1.0 + Inf*im))`, `parse(ComplexF64, string(NaN + NaN*im))`, `parse(ComplexF32, string(1.5f0 + 2.5f0im))`, and `parse(ComplexF16, string(Float16(1.5) + Float16(2.5)im))` all fail with `ArgumentError`. Conversely, `parse(Complex{Int}, \"1--2im\")` silently succeeds and returns `1 + 2im`.",
+      "expected": "`tryparse(Bool, s)` skips leading whitespace before checking `isdigit(c)`; `Complex` parsing does not confuse `true+` with float exponent `e+`, rejects double signs like `\"1--2im\"`, and supports `*im` in `string(1.0 + Inf*im)`.",
+      "suspected_root_cause": "In `base/parse.jl:210-221`, `tryparse_internal(::Type{Bool}, ...)` checks `isdigit(c)` on the very first character before skipping whitespace, so leading whitespace only enters the `true`/`false` branch. In `base/parse.jl:304`, `s[prevind(s, i\u208a)] in ('e','E')` treats the trailing `'e'` of `\"true\"` in `\"true+falseim\"` as an exponent marker; lines 313-336 do not handle the `*` printed before `im` for `Inf`/`NaN`; and line 336 passes `i\u208a+1` directly to `tryparse_internal(T, ...)` which accepts a second leading `+`/`-` sign.",
+      "contract_violated": "Whitespace symmetry and `parse(T, string(x)) == x` roundtrip laws.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "BUG-431"
+        ],
+        "notes": "Wave 7C newly discovered; distinct from BUG-431 (Complex{Unsigned} wrap / typemin(Signed) / hex-float real part).",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-482",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`tryparse`/`parse(BigFloat, ...)` accepts trailing but rejects leading Unicode whitespace, crashes with `TypeError` on public `rounding=RoundUp`, and accepts `base=0` despite its error message",
+      "component": "Base.MPFR",
+      "function": "Base.tryparse(::Type{BigFloat}, ::AbstractString; base, precision, rounding)",
+      "severity": "low",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "base/mpfr.jl:412-419"
+      ],
+      "mwe": "(tryparse(BigFloat, \"1.5\\u00a0\"), tryparse(BigFloat, \"\\u00a01.5\")) # (1.5, nothing)\nparse(BigFloat, \"1.5\"; rounding=RoundUp)                              # TypeError: in keyword argument rounding, expected MPFRRoundingMode, got RoundingMode{:Up}\ntryparse(BigFloat, \"10\"; base=0)                                      # 10.0 (vs ArgumentError for BigInt)",
+      "observed": "`tryparse(BigFloat, \"1.5\\u00a0\")` returns `BigFloat(1.5)` while `tryparse(BigFloat, \"\\u00a01.5\")` returns `nothing`; `parse(BigFloat, \"1.5\"; rounding=RoundUp)` throws `TypeError` demanding internal `Base.MPFR.MPFRRoundingMode` (even though `BigFloat(\"1.5\", RoundUp)` accepts `RoundingMode`); and `tryparse(BigFloat, \"10\"; base=0)` returns `10.0` (and parses `\"0b101\"` as `5.0`) while `base=1` throws `ArgumentError(\"invalid base: base must be 2 \u2264 base \u2264 62, got 1\")`.",
+      "expected": "Leading and trailing Unicode whitespace are handled symmetrically (`lstrip`/`rstrip` or ASCII-only matching `Float64`), and `rounding` keyword accepts public `RoundingMode` values.",
+      "suspected_root_cause": "`base/mpfr.jl:414` calls `rstrip(s)` (stripping all Unicode `isspace`) when `isspace(s[end])`, but never strips leading Unicode whitespace, delegating leading whitespace to C `mpfr_set_str` which only skips ASCII whitespace. Line 412 annotates `rounding::MPFRRoundingMode` without a `RoundingMode` conversion.",
+      "contract_violated": "Parser whitespace symmetry and public `RoundingMode` API consistency.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via `parse`/`tryparse` relational laws.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-483",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`Serialization.serialize` on `SubArray{T,N,<:Array}` crashes with `UndefRefError` on `#undef` elements and hits `StackOverflowError` on cyclic `SubArray`s",
+      "component": "Stdlib.Serialization",
+      "function": "Serialization.serialize(::AbstractSerializer, ::SubArray{T,N,<:Array})",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Serialization/src/Serialization.jl:374-379"
+      ],
+      "mwe": "using Serialization\nv = Vector{Any}(undef, 3); v[2] = \"hi\"\nserialize(IOBuffer(), view(v, 1:3)) # UndefRefError() (whereas serialize(IOBuffer(), v) succeeds)\nv2 = Any[nothing]; sv = view(v2, 1:1); v2[1] = sv\nserialize(IOBuffer(), sv)           # StackOverflowError (with stack-corruption warning!)",
+      "observed": "`serialize(IOBuffer(), view(v, 1:3))` throws `UndefRefError()` when `v` contains `#undef` elements, and `serialize(IOBuffer(), sv)` on a cyclic `SubArray` (`v2[1] = view(v2, 1:1)`) triggers an unconditional `StackOverflowError` (with runtime stack-corruption warning). By contrast, both `serialize(IOBuffer(), v)` and `serialize(IOBuffer(), view(Memory{Any}(...), 1:3))` handle `#undef` and cyclic references cleanly.",
+      "expected": "`serialize` handles `#undef` elements and circular references in `SubArray{T,N,<:Array}` without throwing `UndefRefError` or `StackOverflowError`.",
+      "suspected_root_cause": "`stdlib/Serialization/src/Serialization.jl:374-379` implements `serialize(s, a::SubArray{T,N,<:Array})` by calling `b = unaliascopy(a); serialize_any(s, b)`. `unaliascopy` copies elements via indexing (throwing `UndefRefError` on `#undef`) and allocates a fresh `SubArray`/parent `Array` on every call, completely bypassing `serialize_cycle` and causing infinite recursion on cyclic views.",
+      "contract_violated": "Serialization totality & cycle-preservation law across `Array`, `Memory`, and `SubArray` views.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via Serialization roundtrip laws; distinct from BUG-077, BUG-437, BUG-438.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-484",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`Serialization.serialize`/`deserialize` silently permutes `TypeVar` binder order on `UnionAll` types wrapping a primary `DataType`, corrupting type application",
+      "component": "Stdlib.Serialization",
+      "function": "Serialization.serialize(::AbstractSerializer, ::UnionAll)",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Serialization/src/Serialization.jl:839-855"
+      ],
+      "mwe": "using Serialization\nu = UnionAll(Pair.body.var, UnionAll(Pair.var, Pair.body.body)) # Pair{A, B} where {B, A}\nio = IOBuffer(); serialize(io, u); seekstart(io); u2 = deserialize(io)\n(u{Int}, u2{Int}, u{Int} == u2{Int}) # (Pair{A, Int64} where A, Pair{Int64}, false)",
+      "observed": "For `u = UnionAll(Pair.body.var, UnionAll(Pair.var, Pair.body.body))` (`Pair{A, B} where {B, A}`), `u{Int}` is `Pair{A, Int64} where A`, but after `serialize`/`deserialize` `u2` silently becomes `Pair` (`Pair{A, B} where {A, B}`), so `u2{Int}` is `Pair{Int64, B} where B` (`u{Int} != u2{Int}`).",
+      "expected": "`deserialize(serialize(u))` preserves the exact `UnionAll` binder order so that `u2{Int} == u{Int}`.",
+      "suspected_root_cause": "`stdlib/Serialization/src/Serialization.jl:846` checks only `isa(t, DataType) && t === unwrap_unionall(t.name.wrapper)` and writes only the layer count `n` and `t`, assuming the `UnionAll` layers are in the canonical order of `t.name.wrapper` without checking that each `u.var` matches the corresponding layer of `t.name.wrapper`.",
+      "contract_violated": "Serialization roundtrip law on `UnionAll` types: `deserialize(serialize(u)){T} == u{T}`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via Serialization roundtrip laws on exotic types.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-485",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "`Base64DecodePipe` omits `Base.bytesavailable` despite calling `bytesavailable(pipe.io)` internally, crashing nested `Base64DecodePipe`s with `MethodError` (and omits `GC.@preserve` around `pointer(buffer)`)",
+      "component": "Stdlib.Base64",
+      "function": "Base.bytesavailable(::Base64DecodePipe) / Base64.read_to_buffer / Base.unsafe_write(::Base64EncodePipe, ...)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Base64/src/decode.jl:40-140",
+        "stdlib/Base64/src/buffer.jl:33-35",
+        "stdlib/Base64/src/encode.jl:87-93"
+      ],
+      "mwe": "using Base64\ns = base64encode(base64encode(\"hello\"))\nread(Base64DecodePipe(Base64DecodePipe(IOBuffer(s)))) # MethodError: no method matching bytesavailable(::Base64DecodePipe{IO})\nbytesavailable(Base64DecodePipe(IOBuffer(\"SGVsbG8=\"))) # MethodError",
+      "observed": "Nesting `Base64DecodePipe(Base64DecodePipe(io))` or calling `bytesavailable` / `readavailable` on a `Base64DecodePipe` crashes with `MethodError: no method matching bytesavailable(::Base64DecodePipe{IO})`. In addition, `Base64.read_to_buffer` (`buffer.jl:34`) and `Base.unsafe_write(::Base64EncodePipe, ...)` (`encode.jl:87,92`) pass `pointer(buffer)` to `unsafe_read`/`unsafe_write` without `GC.@preserve buffer`.",
+      "expected": "`Base64DecodePipe` implements `Base.bytesavailable` so that `Base64DecodePipe` streams compose with each other and standard `IO` utilities, and raw `pointer(buffer)` calls are wrapped in `GC.@preserve buffer`.",
+      "suspected_root_cause": "`stdlib/Base64/src/buffer.jl:33` unconditionally calls `bytesavailable(io)` on the underlying stream, while `stdlib/Base64/src/decode.jl` never defines `Base.bytesavailable(::Base64DecodePipe)`.",
+      "contract_violated": "IO stream composability law: `String(read(Base64DecodePipe(Base64DecodePipe(IOBuffer(base64encode(base64encode(s))))))) == s`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via Base64 streaming laws.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-486",
+      "wave": 7,
+      "wave_agent": "Wave 7C",
+      "title": "1-argument `SHA.digest!` on exported `SHAKE_128_CTX`/`SHAKE_256_CTX` silently computes SHA-3 `0x06`-padded hashes instead of SHAKE `0x1f`-padded XOF digests, and `copy(::HMAC_CTX)` throws `MethodError`",
+      "component": "Stdlib.SHA",
+      "function": "SHA.digest!(::SHAKE) / Base.copy(::HMAC_CTX)",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/SHA-b1aa926a09b6ecfbf293ff243496d9614b1e2768/src/shake.jl:1-85",
+        "stdlib/SHA-b1aa926a09b6ecfbf293ff243496d9614b1e2768/src/hmac.jl:6-38"
+      ],
+      "mwe": "using SHA\nctx = SHAKE_256_CTX(); update!(ctx, b\"abc\"); d = digest!(ctx)\n(bytes2hex(d), bytes2hex(shake256(b\"abc\", UInt(32))), d == sha3_256(b\"abc\")) # returns sha3_256, NOT shake256!\nctx128 = SHAKE_128_CTX(); update!(ctx128, b\"abc\"); d128 = digest!(ctx128)\n(bytes2hex(d128), bytes2hex(shake128(b\"abc\", UInt(16)))) # fcc203c6... (non-standard bogus digest!) != 5881092d...\ncopy(HMAC_CTX(SHA256_CTX(), Vector{UInt8}(b\"key\"))) # MethodError: no method matching copy(::HMAC_CTX{SHA256_CTX})",
+      "observed": "Using the documented streaming API (`ctx = SHAKE_256_CTX(); update!(ctx, b\"abc\"); digest!(ctx)`) silently returns `sha3_256(b\"abc\")` (`3a985da7...`) instead of `shake256(b\"abc\", UInt(32))` (`48336660...`), and `SHAKE_128_CTX()` silently returns `fcc203c6...` (neither SHAKE128 `5881092d...` nor any standard SHA-3 hash). In addition, `copy(::HMAC_CTX)` throws `MethodError` whereas `copy` is defined for all other `SHA_CTX` types.",
+      "expected": "Streaming `digest!(ctx)` on `SHAKE_128_CTX`/`SHAKE_256_CTX` matches `shake128`/`shake256` (using `0x1f` domain separation) or rejects 1-argument `digest!`, and `copy(::HMAC_CTX)` copies the inner context and outer pad.",
+      "suspected_root_cause": "`SHAKE <: SHA3_CTX` in `shake.jl` only defines 3-argument `digest!(::T, d::UInt, p::Ptr{UInt8})`, so 1-argument `digest!(::SHAKE)` silently falls back to `digest!(::SHA3_CTX)` in `sha3.jl`, which pads with SHA-3's `0x06` byte instead of SHAKE's `0x1f` byte. `hmac.jl` omits a `Base.copy(::HMAC_CTX)` method.",
+      "contract_violated": "SHA streaming vs one-shot equivalence law: `digest!(update!(CTX(), data)) == oneshot(data)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7C newly discovered via SHA streaming vs one-shot laws; distinct from BUG-080 and BUG-088.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-487",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`hash(WeakRef(:a)) != hash(:a)` despite `isequal(WeakRef(:a), :a) === true`, completely breaking `WeakKeyDict` lookup/deletion/equality for `Symbol` keys",
+      "component": "Base.Collections",
+      "function": "Base.hash(::WeakRef) / Base.hash(::Symbol) / Base.WeakKeyDict",
+      "severity": "high",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/hashing.jl:40-41",
+        "base/hashing.jl:296",
+        "base/weakdict.jl:90-188"
+      ],
+      "mwe": "isequal(WeakRef(:a), :a), hash(WeakRef(:a)) == hash(:a)\nw = WeakKeyDict(:a => 1, :b => 2); d = Dict(:a => 1, :b => 2)\nhaskey(w, :a)            # false\nw[:a]                    # KeyError: key :a not found\ndelete!(w, :a); length(w) # still 2\n(w == d, d == w)         # (true, false)\n(isequal(w, d), isequal(d, w)) # (true, false)",
+      "observed": "`isequal(WeakRef(:a), :a)` and `isequal(:a, WeakRef(:a))` are both `true`, yet `hash(WeakRef(:a)) != hash(:a)`. Consequently `WeakKeyDict` stores `WeakRef(:a)` under `hash(WeakRef(:a))` while `haskey(w, :a)`, `w[:a]`, `get(w, :a, def)`, `pop!(w, :a)`, `delete!(w, :a)`, `(:a => 1) in w`, `Dict(:a => 1, :b => 2) == w`, and `isequal(d, w)` probe `w.ht` using `hash(:a)` and fail to find `:a`, causing `KeyError`, silent no-op `delete!`, and asymmetric `==`/`isequal`. Similarly `:a in Set([WeakRef(:a)])` is `false`.",
+      "expected": "`hash(WeakRef(x)) == hash(x)` whenever `isequal(WeakRef(x), x)` (by defining `hash(w::WeakRef) = hash(w.value)`), so `WeakKeyDict` lookup, deletion, membership, and equality work consistently for `Symbol` keys.",
+      "suspected_root_cause": "`base/hashing.jl:296` overrides only the 1-argument `hash(x::Symbol) = objectid(x)`, while `base/hashing.jl:41` defines only the 2-argument `hash(w::WeakRef, h::UInt) = hash(w.value, h)`. Calling 1-arg `hash(WeakRef(:a))` therefore dispatches to `hash(data::Any) = hash(data, HASH_SEED)` -> `hash(:a, HASH_SEED)` -> `hash(objectid(:a), HASH_SEED) != objectid(:a)`.",
+      "contract_violated": "Fundamental hashing invariant `isequal(a, b) ==> hash(a) == hash(b)`, `AbstractDict` CRUD invariant `haskey(setindex!(d, v, k), k) == true`, and symmetry of `==` and `isequal`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; no duplicate in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-488",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`searchsorted*` and `insorted` on empty `AbstractRange` report false membership (`insorted(0, 0:-1:1) === true`) or crash with `BoundsError`, and truncate duplicate runs on sub-ULP float ranges",
+      "component": "Base.Sort",
+      "function": "Base.Sort.searchsortedfirst / searchsortedlast / searchsorted / insorted",
+      "severity": "high",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/sort.jl:247-301"
+      ],
+      "mwe": "isempty(0:-1:1), insorted(0, 0:-1:1), searchsorted(0:-1:1, 0) # (true, true, 1:1)\nisempty(1:0), insorted(1, 1:0; rev=true), searchsortedfirst(1:0, 0; rev=true) # (true, true, 2)\nsearchsortedfirst(0.0:-1.0:1.0, 0.5)   # BoundsError\ninsorted(0.5, LinRange(0.0, 1.0, 0))   # BoundsError\ninsorted(0.5, 1.0:1.0:0.0; rev=true)   # BoundsError\nr = LinRange(1.0, nextfloat(1.0), 5); (searchsorted(r, 1.0), searchsorted(collect(r), 1.0)) # (1:1, 1:3)",
+      "observed": "On empty integer ranges, `insorted(0, 0:-1:1)` returns `true` and `searchsorted(0:-1:1, 0)` returns `1:1`; with `rev=true`, `insorted(1, 1:0; rev=true)` returns `true` and `searchsortedfirst(1:0, 0; rev=true)` returns out-of-bounds `2`. On empty float ranges (`0.0:-1.0:1.0`, `LinRange(0.0, 1.0, 0)`, `1.0:1.0:0.0` with `rev=true`), `searchsorted*` and `insorted` crash with `BoundsError`. On sub-ULP float ranges with repeated values (`LinRange(1.0, nextfloat(1.0), 5)` or `StepRangeLen(1.0, eps(1.0)/4, 5)`), `searchsorted(r, 1.0)` returns `1:1` instead of `1:3` and `searchsorted(r, nextfloat(1.0))` returns `5:5` instead of `4:5`.",
+      "expected": "`searchsortedfirst`/`searchsortedlast`/`searchsorted`/`insorted` on any `AbstractRange` must agree with `collect(r)`: on empty ranges they must return `1`, `0`, `1:0`, and `false` without throwing; on float ranges with repeated adjacent values they must return the full matching index span.",
+      "suspected_root_cause": "`base/sort.jl:247-301` implements O(1) formulas for `AbstractRange{<:Real}` and `AbstractRange{<:Integer}` without an `isempty(a)` check (so empty ranges with `first(a) <= x <= last(a)` or reversed orderings fall into the `else` branch and index `a[n]` out of bounds or return non-empty indices), and the `AbstractRange{<:Real}` formula computes a single index `n = round(Integer, (x - f)/h + 1)` assuming every index has a distinct value rather than handling step underflow below ULP.",
+      "contract_violated": "Range/vector binary-search equivalence `searchsorted*(r, x; rev) == searchsorted*(collect(r), x; rev)` and empty-collection law `isempty(r) ==> !insorted(x, r) && searchsorted(r, x) == 1:0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; distinct from BUG-028 (float overflow) and BUG-325 (-0.0/Int128 floor).",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-489",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`unique`, `allunique`, and `allequal` on floating-point `AbstractRange`s crash with `InexactError` on `Inf`/`NaN` zero-step ranges and return wrong results on `NaN`/`Inf`/sub-ULP ranges",
+      "component": "Base.Collections",
+      "function": "Base.unique(::AbstractRange) / Base.allunique(::AbstractRange) / Base.allequal(::AbstractRange)",
+      "severity": "high",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/set.jl:264",
+        "base/set.jl:548",
+        "base/set.jl:662"
+      ],
+      "mwe": "unique(StepRangeLen(Inf, 0.0, 3))   # InexactError(:Int64, NaN)\nunique(StepRangeLen(NaN, 0.0, 3))   # InexactError(:Int64, NaN)\nr1 = StepRangeLen(1.0, 1e-20, 4)    # collect(r1) == [1.0, 1.0, 1.0, 1.0]\n(allunique(r1), allequal(r1), length(unique(r1))) # (true, false, 4) vs (false, true, 1)\nr2 = LinRange(1.0, nextfloat(1.0), 5)\n(allunique(r2), length(unique(r2))) # (true, 5) vs (false, 2)\nr3 = StepRangeLen(NaN, 1.0, 3)\n(allunique(r3), allequal(r3), length(unique(r3))) # (true, false, 3) vs (false, true, 1)",
+      "observed": "`unique(StepRangeLen(Inf, 0.0, 3))` and `unique(StepRangeLen(NaN, 0.0, 3))` crash with `InexactError(:Int64, NaN)`. For `StepRangeLen(1.0, 1e-20, 4)` (whose elements are all `1.0`), `allunique` returns `true`, `allequal` returns `false`, and `unique` returns all 4 identical elements. For `LinRange(1.0, nextfloat(1.0), 5)` (3 copies of `1.0` and 2 copies of `nextfloat(1.0)`), `allunique` returns `true` and `unique` retains duplicates. For `StepRangeLen(NaN, 1.0, 3)`, `StepRangeLen(Inf, 1.0, 3)`, and `LinRange(NaN, NaN, 3)`, `allunique` returns `true`, `allequal` returns `false`, and `unique` returns length 3.",
+      "expected": "`unique(r)`, `allunique(r)`, and `allequal(r)` must agree with `unique(collect(r))`, `allunique(collect(r))`, and `allequal(collect(r))` without crashing.",
+      "suspected_root_cause": "`base/set.jl:548` (`allunique(r::AbstractRange) = !iszero(step(r)) || length(r) <= 1`) and `base/set.jl:662` (`allequal(r::AbstractRange) = iszero(step(r)) || length(r) <= 1`) assume nonzero `step(r)` implies all elements are distinct, ignoring `NaN`/`Inf` values and floating-point step underflow (`|step(r)| < eps(x)`). In `base/set.jl:264`, `unique(r::AbstractRange)` calls `oftype(r, r[begin]:r[begin])`, which fails on `Inf:Inf` and `NaN:NaN`.",
+      "contract_violated": "Range/array semantic equivalence: `collect(unique(r)) == unique(collect(r))`, `allunique(r) == allunique(collect(r))`, and `allequal(r) == allequal(collect(r))`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; no duplicate in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-490",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`replace(s::AbstractSet{Union{T, Missing}}, missing => x)` crashes with `MethodError`/`TypeError` by copying un-replaced elements into narrowed `Set{T}` before replacing",
+      "component": "Base.Collections",
+      "function": "Base.replace(::AbstractSet, ::Pair...) / Base._copy_oftype",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/set.jl:725",
+        "base/set.jl:734",
+        "base/set.jl:844-853"
+      ],
+      "mwe": "replace(Set{Union{Int, Missing}}([1, missing]), missing => 0)   # MethodError(convert, (Int64, missing))\nreplace(Set{Union{Int, Nothing}}([1, nothing]), nothing => 0)   # MethodError(convert, (Int64, nothing))\nreplace(IdSet{Union{Int, Missing}}([1, missing]), missing => 0) # TypeError(:var\"dict key\", \"\", Int64, missing)",
+      "observed": "`replace` on any `Set` or `IdSet` with a `Union{T, Singleton}` element type (such as `Missing`, `Nothing`, or a user singleton struct) crashes when the singleton value is actually present in the set and `count` is omitted, even though `replace(Union{Int,Missing}[1, missing], missing => 0)` succeeds and `replace(Set{Union{Int,Missing}}([1, missing]), missing => 0; count=1)` succeeds.",
+      "expected": "`replace(Set{Union{Int, Missing}}([1, missing]), missing => 0)` should return `Set{Int}([1, 0])` (matching `replace`'s documented singleton-subtraction behavior for `Union{T, Missing}`).",
+      "suspected_root_cause": "`base/set.jl:847-848` computes the narrowed result element type `T = promote_type(subtract_singletontype(eltype(A), old_new...), V)` (e.g. `Int`) and passes `_similar_or_copy(A, T)` to `replace_pairs!`. For `AbstractSet`, `_similar_or_copy(A, T)` calls `_copy_oftype(A, T) = union!(empty(A, T), A)` (`base/set.jl:725`), which tries to insert all un-replaced elements of `A` (including `missing`) into `Set{Int}` before `_replace!` ever runs.",
+      "contract_violated": "`replace` totality & collection parity: `replace(Set(v), old => new) == Set(replace(v, old => new))`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; no duplicate in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-491",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`BitSet` breaks `union` commutativity and `AbstractSet` parity with `Set{Int}`: `union`, `setdiff`, `delete!`, and `pop!` throw `MethodError` on non-`Integer` inputs and `pop!` returns wrong type",
+      "component": "Base.Collections",
+      "function": "Base.union(::BitSet, ...) / Base.delete!(::BitSet, _) / Base.pop!(::BitSet, _) / Base.setdiff",
+      "severity": "high",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/bitset.jl:261-280",
+        "base/bitset.jl:295"
+      ],
+      "mwe": "union(BitSet([1, 2]), Set([1.0, 4.0]))   # MethodError(push!, (BitSet([1, 2]), 1.0))\nunion(Set([1.0, 4.0]), BitSet([1, 2]))   # Set([1.0, 2.0, 4.0])\ndelete!(BitSet([1, 2]), 1.0)             # MethodError\ndelete!(BitSet([1, 2]), \"a\")             # MethodError\npop!(BitSet([1, 2]), \"a\", :def)          # MethodError\nsetdiff(BitSet([1, 2]), [1.0, 2.5])      # MethodError\npop!(BitSet([1, 2]), Int8(1))            # returns Int8(1) instead of Int64(1)",
+      "observed": "`union(BitSet([1, 2]), Set([1.0, 4.0]))` and `union(BitSet([1, 2]), Set([\"a\"]))` crash with `MethodError(push!, ...)` while the commuted `union(Set([1.0, 4.0]), BitSet([1, 2]))` succeeds (and `intersect`/`symdiff` on `BitSet` also promote to `Set`). `delete!`, `pop!`, `setdiff`, `setdiff!`, and `symdiff!` on `BitSet` all crash with `MethodError` on `Float64`/`String`/`Missing` arguments where `Set{Int}` succeeds. `pop!(BitSet([1, 2]), Int8(1))` returns `Int8(1)` instead of `Int(1)`.",
+      "expected": "`union(BitSet, other)` should promote element types when `other` contains non-`Int`s (preserving commutativity with `union(other, BitSet)`); `delete!(::BitSet, x)` and `pop!(::BitSet, x[, default])` should accept any `x` using `isequal` semantics matching `Set{Int}`; and `pop!(s::BitSet, n::Integer)` should return `Int`.",
+      "suspected_root_cause": "`base/bitset.jl:295` defines `union(s::BitSet, sets...) = union!(copy(s), sets...)` unconditionally for any `sets...` instead of restricting to `BitSet`s or promoting eltypes via `AbstractSet`'s `union`. `base/bitset.jl:261-280` only defines `delete!` and `pop!` for `n::Integer` (missing generic `::Any` fallbacks) and returns `n` unconverted instead of `Int(n)`.",
+      "contract_violated": "Set algebra commutativity `union(a, b) == union(b, a)`, `BitSet`/`Set{Int}` behavioral equivalence, and `pop!(s::AbstractSet{T}, x) isa T`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; distinct from BUG-021 (intersect! stale offset) and BUG-403 (in(::Any, ::BitSet)).",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-492",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`Iterators.countfrom(true)` / `countfrom(Complex{Bool}(true, false))` has unsound `eltype` (`Bool`/`Complex{Bool}`) and crashes `collect(Iterators.take(..., 3))` with `InexactError`",
+      "component": "Base.Iterators",
+      "function": "Base.Iterators.countfrom",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/iterators.jl:721-724"
+      ],
+      "mwe": "it = Iterators.countfrom(true)\neltype(it)                                  # Bool (HasEltype)\ncollect(Iterators.take(it, 3))              # InexactError(:Bool, (Bool, 2))\ncollect(Iterators.take(Iterators.countfrom(false, true), 3))               # InexactError(:Bool, (Bool, 2))\ncollect(Iterators.take(Iterators.countfrom(Complex{Bool}(true, false)), 3)) # InexactError(:Bool, (Bool, 2))",
+      "observed": "`Iterators.countfrom(true)`, `Iterators.countfrom(false, true)`, and `Iterators.countfrom(Complex{Bool}(true, false))` declare `IteratorEltype === HasEltype()` with `eltype === Bool` (or `Complex{Bool}`), but `iterate` yields `true, 2, 3, ...` (`Int64` from step 2 onward), violating `all(x -> x isa eltype(it), it)` and causing `collect(Iterators.take(it, 3))` to crash with `InexactError(:Bool, (Bool, 2))`.",
+      "expected": "`eltype(Iterators.countfrom(start, step))` must be a supertype of all iterated elements (specifically `typeof(start + step)`, i.e. `Int` for `Bool` and `Complex{Int}` for `Complex{Bool}`), so `collect(Iterators.take(it, 3))` returns `[1, 2, 3]` / `[0, 1, 2]`.",
+      "suspected_root_cause": "`base/iterators.jl:722-723` defines `countfrom(start::Number, step::Number) = Count(promote(start, step)...)` and `countfrom(start) = Count(start, oneunit(start))`, bypassing the `typeof(start + step)` promotion used by the generic method `countfrom(start::T, step::S) = Count{typeof(start+step), S}(start, step)` on line 721.",
+      "contract_violated": "Iterator `eltype` soundness law: `all(x -> x isa eltype(it), collect(Iterators.take(it, k)))`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; no duplicate in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-493",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`last` on empty `Iterators.product`, `enumerate`, and `Iterators.cycle` over empty ranges returns bogus out-of-collection elements instead of throwing",
+      "component": "Base.Iterators",
+      "function": "Base.last(::Iterators.ProductIterator) / Base.last(::Iterators.Enumerate) / Base.last(::Iterators.Cycle)",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/iterators.jl:206",
+        "base/iterators.jl:1072",
+        "base/iterators.jl:1258"
+      ],
+      "mwe": "isempty(Iterators.product(1:2, 1:0)), last(Iterators.product(1:2, 1:0)) # (true, (2, 0))\nisempty(enumerate(1:0)), last(enumerate(1:0))                           # (true, (0, 0))\nisempty(enumerate(1:0; from=10)), last(enumerate(1:0; from=10))         # (true, (9, 0))\nisempty(Iterators.cycle(1:0)), last(Iterators.cycle(1:0))               # (true, 0)",
+      "observed": "`Iterators.product(1:2, 1:0)`, `enumerate(1:0)`, and `Iterators.cycle(1:0)` are all empty (`isempty === true`, `collect` is empty, and `first` throws `ArgumentError`), yet `last` silently returns `(2, 0)`, `(0, 0)` (or `(9, 0)` with `from=10`), and `0` respectively.",
+      "expected": "`last(it)` on any empty non-range iterator should throw `ArgumentError` (consistent with `first(it)` and `last(collect(it))`).",
+      "suspected_root_cause": "`base/iterators.jl:206` (`last(e::Enumerate) = (e.from + length(e.itr) - 1, last(e.itr))`), `base/iterators.jl:1072` (`last(it::Cycle) = last(it.xs)`), and `base/iterators.jl:1258` (`last(p::ProductIterator) = Base.map(last, p.iterators)`) delegate directly to `last` on the wrapped iterators without checking `isempty`, even though empty `AbstractRange`s like `1:0` define `last(1:0) == 0` rather than throwing.",
+      "contract_violated": "Empty-iterator `last` contract: `isempty(it) ==> last(it)` throws (must agree with `last(collect(it))`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; no duplicate in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-494",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`findfirst`/`findlast`/`findnext`/`findprev` on `BitArray` eagerly evaluate `f(false)::Bool` and `f(true)::Bool` before checking emptiness or element presence, crashing on `==(missing)` and partial predicates",
+      "component": "Base.Arrays",
+      "function": "Base.findnext(::Function, ::BitArray, ::Integer) / Base.findprev(::Function, ::BitArray, ::Integer)",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/bitarray.jl:1539-1550",
+        "base/bitarray.jl:1615-1626"
+      ],
+      "mwe": "findfirst(==(missing), Bool[])                     # nothing\nfindfirst(==(missing), BitVector())                # MethodError(convert, (Bool, missing))\nfindlast(==(missing), BitVector())                 # MethodError(convert, (Bool, missing))\nfindfirst(x -> x ? true : missing, fill(true, 5))  # 1\nfindfirst(x -> x ? true : missing, trues(5))       # MethodError(convert, (Bool, missing))\nfindfirst(x -> (x || error(\"boom\")), fill(true, 5)) # 1\nfindfirst(x -> (x || error(\"boom\")), trues(5))      # ErrorException(\"boom\")",
+      "observed": "On an empty `BitVector()`, `findfirst(==(missing), BitVector())` and `findlast(==(missing), BitVector())` crash with `MethodError(convert, (Bool, missing))` instead of returning `nothing`. On `trues(5)` (which contains no `false`), `findfirst(x -> x ? true : missing, trues(5))` and `findfirst(x -> (x || error(\"boom\")), trues(5))` crash instead of returning `1`, breaking `BitArray` vs `Array{Bool}` equivalence.",
+      "expected": "`findfirst`/`findlast`/`findnext`/`findprev` on `BitArray` must check emptiness/bounds before calling `testf` and must not fail by calling `testf` on `Bool` values that do not occur in the searched region.",
+      "suspected_root_cause": "`base/bitarray.jl:1540-1542` (`_findnext_int`) and `base/bitarray.jl:1616-1618` (`_findprev_int`) unconditionally execute `f0::Bool = testf(false); f1::Bool = testf(true)` at function entry, before checking `start > length(B)` / `start <= 0` or inspecting the first element / whether `false` or `true` occurs in `B`.",
+      "contract_violated": "`BitArray` vs `Array{Bool}` equivalence: `findfirst(f, BitArray(A)) == findfirst(f, A)` and `findlast(f, BitArray(A)) == findlast(f, A)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; distinct from BUG-418, BUG-419, and BUG-426.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-495",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`Iterators.takewhile` and `Iterators.dropwhile` over-constrain `P <: Function`, rejecting `Type`s and callable structs accepted by `Iterators.filter` and `Iterators.map`",
+      "component": "Base.Iterators",
+      "function": "Base.Iterators.takewhile / Base.Iterators.dropwhile",
+      "severity": "low",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/iterators.jl:900",
+        "base/iterators.jl:955"
+      ],
+      "mwe": "collect(Iterators.filter(Bool, [1, 1, 0, 1]))    # [1, 1, 1]\nIterators.takewhile(Bool, [1, 1, 0, 1])          # MethodError(TakeWhile, (Bool, [1, 1, 0, 1]))\nIterators.dropwhile(Bool, [1, 1, 0, 1])          # MethodError(DropWhile, (Bool, [1, 1, 0, 1]))\nstruct LtK; k::Int; end; (p::LtK)(x) = x < p.k\nIterators.takewhile(LtK(4), 1:6)                 # MethodError",
+      "observed": "`Iterators.takewhile` and `Iterators.dropwhile` throw `MethodError` whenever `pred` is a callable struct or `Type` (not `<: Function`), whereas `Iterators.filter`, `Iterators.map`, `Iterators.accumulate`, and `Base.filter` accept arbitrary callables.",
+      "expected": "`TakeWhile{I,P}` and `DropWhile{I,P}` should drop the `<: Function` parameter constraint so any callable predicate works uniformly across `Base.Iterators`.",
+      "suspected_root_cause": "`base/iterators.jl:900` defines `struct TakeWhile{I,P<:Function}` and `base/iterators.jl:955` defines `struct DropWhile{I,P<:Function}`, unlike `Filter{F,I}` (line 532) and `Accumulate{F,I,T}` (line 608) which leave `F` unconstrained.",
+      "contract_violated": "Higher-order iterator callable uniformity across `Iterators.filter`, `Iterators.takewhile`, and `Iterators.dropwhile`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; no duplicate in contracts_bugs.json.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-496",
+      "wave": 7,
+      "wave_agent": "Wave 7D",
+      "title": "`map!(f, values(wkd::WeakKeyDict))` skips `wkd.lock`, invokes `f` on already-GC'd dead entries, and returns the internal `ValueIterator{Dict{WeakRef, V}}` instead of `values(wkd)`",
+      "component": "Base.Collections",
+      "function": "Base.map!(::Any, ::Base.ValueIterator{<:WeakKeyDict})",
+      "severity": "medium",
+      "category": "correctness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified 100% public-API reproducer.",
+      "locations": [
+        "base/weakdict.jl:143"
+      ],
+      "mwe": "k = [1, 2]; wkd = WeakKeyDict(k => 10); vs = values(wkd)\nres = map!(x -> x + 1, vs)\nres === vs        # false (returns ValueIterator{Dict{WeakRef, Int64}})\nfunction mk(); w = WeakKeyDict{Vector{Int},Int}(); w[[1,2,3]] = 100; w; end\nw = mk(); GC.gc(); GC.gc()\ncalls = Int[]; map!(x -> (push!(calls, x); x + 1), values(w))\ncalls, isempty(w) # ([100], true)",
+      "observed": "`map!(f, values(wkd))` returns `ValueIterator{Dict{WeakRef, V}}` (not `=== values(wkd)`), leaking the private `wkd.ht` backing dictionary; it does not acquire `wkd.lock` (racing with concurrent `WeakKeyDict` operations); and it does not clean up finalized keys (`_cleanup_locked`), so `f` is invoked on values of already-GC'd dead entries even when `isempty(wkd)` is `true`.",
+      "expected": "`map!(f, iter::ValueIterator{<:WeakKeyDict})` should acquire `lock(iter.dict)`, clean up dead entries (or skip `k.value === nothing`), update only live values, and return `iter` (`res === iter`).",
+      "suspected_root_cause": "`base/weakdict.jl:143` is a one-liner `map!(f, iter::ValueIterator{<:WeakKeyDict}) = map!(f, values(iter.dict.ht))` that bypasses locking, cleanup, and returns the inner `ValueIterator`.",
+      "contract_violated": "`map!` return-identity contract `map!(f, dest) === dest`, `WeakKeyDict` thread-safety locking invariant, and dead-entry invisibility invariant.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7D newly discovered; distinct from BUG-107 and BUG-438.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-497",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`JuliaLowering` crashes with uncaught internal `KeyError` in `expand_captured_sp_deps!` when a `@generated` function with `where` static parameters returns a closure, comprehension, or generator capturing a static parameter",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.expand_captured_sp_deps!",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both default `./usr/bin/julia` (`Base.JuliaLowering`) and in-tree `JuliaLowering`.",
+      "locations": [
+        "JuliaLowering/src/scope_analysis.jl:746-773",
+        "JuliaLowering/src/runtime.jl:204-230"
+      ],
+      "mwe": "@generated function g(x::T) where {T}\n    :(let f = () -> T; (f(), x) end)\nend\ng(10) # KeyError: key 4 not found\n\n@generated function g2(x::T) where {T}\n    :([T for _ in 1:2])\nend\ng2(10) # KeyError: key 3 not found",
+      "observed": "Calling `g(10)` or `g2(10)` crashes inside `JuliaLowering.expand_captured_sp_deps!` with an uncaught internal `KeyError: key 4 not found` (or `key 3 not found`).",
+      "expected": "Throw the clean user-facing error `The function body AST defined by this @generated function is not pure. This likely means it contains a closure, a comprehension or a generator.` (matching `flisp` lowering).",
+      "suspected_root_cause": "`expand_captured_sp_deps!` (`JuliaLowering/src/scope_analysis.jl:754`) unconditionally indexes `ctx.sp_typevars[sp]` assuming every `:static_parameter` binding originated from a surrounding `method_defs` / `:typevar` scope. Inside `_lower_generated_code`, static parameters from the generated method signature are synthesized directly on `:generated_lambda` without `:typevar` entries in `ctx.sp_typevars` (unlike line 760, which already guards with `get(ctx.sp_typevars, b.id, IdTag(0))`).",
+      "contract_violated": "Differential parity law (`JuliaLowering` vs `flisp`) and total error-handling law: lowering valid/impure `@generated` ASTs must never crash with uncaught internal `KeyError`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via JuliaLowering vs flisp differential suite.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-498",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`JuliaSyntax` `Expr(parseall(SyntaxNode, code))` silently corrupts parenthesized dot-operators (`(.+) === (.+)`, `(.+)(1, 2)`, `:(.+)`, `(.+){Int}`, `Base.:(.+)`) and interpolated literal strings (`\"$(\\\"str\\\")\"`)",
+      "component": "JuliaSyntax",
+      "function": "Base.Expr(::JuliaSyntax.SyntaxNode) / JuliaSyntax.build_tree(::Type{SyntaxNode}, ::ParseStream) / JuliaSyntax.fixup_Expr_child",
+      "severity": "high",
+      "category": "broken_roundtrip",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both `Base.JuliaSyntax` and in-tree `JuliaSyntax`.",
+      "locations": [
+        "JuliaSyntax/src/porcelain/syntax_node.jl:141",
+        "JuliaSyntax/src/porcelain/syntax_node.jl:309",
+        "JuliaSyntax/src/integration/expr.jl:118-126",
+        "JuliaSyntax/src/integration/expr.jl:155-165"
+      ],
+      "mwe": "using Base.JuliaSyntax\ne1 = JuliaSyntax.parseall(Expr, \"(.+) === (.+)\")\ne2 = Expr(JuliaSyntax.parseall(JuliaSyntax.SyntaxNode, \"(.+) === (.+)\"))\neval(e1) # true\neval(e2) # ERROR: UndefVarError: `.+` not defined!\n\neval(JuliaSyntax.parseall(Expr, \":(.+)\")) # Expr(:., :+)\neval(Expr(JuliaSyntax.parseall(JuliaSyntax.SyntaxNode, \":(.+)\"))) # :.+ (Symbol!)\n\nJuliaSyntax.parseall(Expr, \"\\\"\\$(\\\"str\\\")\\\"\").args[end] # Expr(:string, Expr(:string, \"str\"))\nExpr(JuliaSyntax.parseall(JuliaSyntax.SyntaxNode, \"\\\"\\$(\\\"str\\\")\\\"\")).args[end] # \"str\"",
+      "observed": "`Expr(parseall(SyntaxNode, code))` turns `(.+) === (.+)` into `Expr(:call, :(===), :.+, Expr(:., :+))` (crashing at runtime with `UndefVarError: .+ not defined`), turns `(.+)(1, 2)` into `1 .+ 2`, turns `:(.+)` into `QuoteNode(:.+)` instead of `Expr(:quote, Expr(:., :+))`, turns `(.+){Int}` into `Expr(:curly, :.+, :Int)`, and collapses `\"$(\\\"str\\\")\"` / `\"a$(\\\"b\\\")c\"` into plain string literals `\"str\"` / `\"abc\"` (violating issue #38501).",
+      "expected": "`Expr(parseall(SyntaxNode, code))` must produce the exact same `Expr` AST as `parseall(Expr, code)`.",
+      "suspected_root_cause": "`build_tree(::Type{SyntaxNode}, ...)` defaults to `keep_parens=false` (`syntax_node.jl:141, 309`), stripping `K\"parens\"` wrapper nodes before `to_expr` runs. However, `fixup_Expr_child` (`expr.jl:155-165`) and `_string_to_Expr` (`expr.jl:118-126`) rely on `@isexpr(arg, :parens)` to inhibit dot-operator coalescing (`was_parens`) and to preserve interpolated literal strings (`Expr(:string, ex)`).",
+      "contract_violated": "AST representation roundtrip law: `Expr(parseall(SyntaxNode, code)) == parseall(Expr, code)` (up to `LineNumberNode`s).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via JuliaSyntax Expr vs SyntaxNode roundtrip law.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-499",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`@__FUNCTION__` inside `Base.Experimental.@opaque` returns the raw internal captures tuple (exposing mutable `Core.Box` objects to user code); in keyword defaults it reports a misleading comprehension/generator error (or internal slot error in flisp)",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.expand_opaque_closure / JuliaLowering.vst1 / Base.@__FUNCTION__",
+      "severity": "high",
+      "category": "soundness",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both `JuliaLowering` and `flisp`.",
+      "locations": [
+        "JuliaLowering/src/desugaring.jl:3061-3109",
+        "JuliaLowering/src/closure_conversion.jl:603-641",
+        "JuliaLowering/src/validation.jl:330-333",
+        "JuliaLowering/src/validation.jl:853-858"
+      ],
+      "mwe": "function f()\n    a = 1\n    oc = Base.Experimental.@opaque (x) -> (a += x; @__FUNCTION__)\n    oc(1)\nend\nf() # returns (Core.Box(2),) :: Tuple{Core.Box}, NOT oc!\n\nfunction g(x; k=@__FUNCTION__); k; end\n# JuliaLowering: syntax: current function not defined in comprehension or generator\n# flisp: syntax: Attempted to use slot marked unused",
+      "observed": "Evaluating `@__FUNCTION__` inside `Base.Experimental.@opaque` returns the internal captures tuple (e.g., `(Core.Box(2),)` when capturing a mutated local `a`, or `()` when nothing is captured) instead of the `OpaqueClosure` or a lowering error. Using `@__FUNCTION__` in a keyword default argument throws `current function not defined in comprehension or generator` in `JuliaLowering` and `Attempted to use slot marked unused` in `flisp`.",
+      "expected": "`@__FUNCTION__` should either evaluate to the enclosing callable or be cleanly rejected as unsupported in `OpaqueClosure` / keyword defaults, and must never leak internal `Core.Box` objects to user code.",
+      "suspected_root_cause": "In `OpaqueClosure` lowering, slot 1 (`#self#`) holds the captures tuple containing raw `Core.Box`es rather than the `OpaqueClosure` object itself, yet `:thisfunction` compiles directly to slot 1 without rejecting or wrapping it. In `vst1_param_kw` (`validation.jl:853`), `return_ok=false` is inherited from `vst1_function` (`validation.jl:687`), and `:thisfunction` (`validation.jl:332`) maps `!vcx.return_ok` unconditionally to `current function not defined in comprehension or generator`.",
+      "contract_violated": "Abstraction and runtime-safety invariant: public `@__FUNCTION__` must return the current callable or throw a clean syntax error, never expose internal `Core.Box` storage.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via @__FUNCTION__ + @opaque / kwarg differential testing.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-500",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`Base._defaultctors` causes instant `SIGSEGV` (NULL dereference in `jl_new_code_info_from_ir`) on `struct S; ccall::Int; end` and `struct S; cglobal::Int; end` under `JULIA_USE_FLISP_LOWERING=1`",
+      "component": "Runtime/Codegen",
+      "function": "Base._defaultctors / jl_new_code_info_from_ir",
+      "severity": "critical",
+      "category": "segfault",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer under `JULIA_USE_FLISP_LOWERING=1 ./usr/bin/julia`.",
+      "locations": [
+        "base/essentials.jl:1471-1488",
+        "src/method.c:514"
+      ],
+      "mwe": "# Run with: JULIA_USE_FLISP_LOWERING=1 ./usr/bin/julia -e 'struct S; ccall::Int; end'\nstruct S\n    ccall::Int\nend\n# Also crashes identically with `cglobal::Int`.",
+      "observed": "Immediate `signal 11: Segmentation fault` (`Fault at memory address: 0x160`) in `jl_new_code_info_from_ir` (`src/method.c:514`) called from `Base._defaultctors` (`base/essentials.jl:1488`).",
+      "expected": "Either define the struct and its default constructors cleanly (as in `JuliaLowering`) or throw a clean `ErrorException` without segfaulting.",
+      "suspected_root_cause": "`Base._defaultctors` (`base/essentials.jl:1471-1488`) constructs `Expr(:lambda, argnames, ...)` using raw struct field names (`:ccall`/`:cglobal`), calls `ccall(:jl_lower, ...)` without checking whether lowering returned `Expr(:error, msg)`, blindly extracts `[1]` (obtaining the `String` error message instead of a `Core.CodeInfo`), and passes that `String` directly as the `ci` argument to `ccall(:jl_method_def, ...)`, causing `jl_new_code_info_from_ir` to dereference a `String` as a `jl_code_info_t*`.",
+      "contract_violated": "Memory safety invariant: defining a `struct` with any parser-accepted field name must never pass a non-`CodeInfo` object to `jl_method_def` or segfault.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via JuliaLowering vs flisp struct field validation comparison.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-501",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`JuliaLowering` fails to reject duplicate argument types on vararg parameters in `Base.Experimental.@opaque`, silently discarding the parameter type annotation",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.expand_opaque_closure",
+      "severity": "medium",
+      "category": "lowering_divergence",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both default `./usr/bin/julia` and in-tree `JuliaLowering`.",
+      "locations": [
+        "JuliaLowering/src/desugaring.jl:3070-3081"
+      ],
+      "mwe": "oc = Base.Experimental.@opaque Tuple{Vararg{String}}->Any (x::Int...) -> x\noc(\"hello\") # returns (\"hello\",) in JuliaLowering!\n# flisp: syntax: Opaque closure argument type may not be specified both in the method signature and separately",
+      "observed": "`JuliaLowering` accepts `(x::Int...) -> x` alongside an explicit `Tuple{Vararg{String}}->Any` signature, silently discards `::Int`, and returns `(\"hello\",)` at runtime.",
+      "expected": "Throw `LoweringError: opaque closure argument type may not be specified both in the method signature and separately`, matching `flisp` and matching non-vararg `(x::Int) -> x`.",
+      "suspected_root_cause": "`expand_opaque_closure` (`JuliaLowering/src/desugaring.jl:3072`) checks `if head(argt) !== :nothing && head(a) === :(::)` before unwrapping `:...`. For a typed vararg `x::Int...`, `a` has head `:...` wrapping `[:(::) x Int]`, so the check is bypassed and `inner_arg_types` is then ignored because `argt !== :nothing`.",
+      "contract_violated": "Differential parity law (`JuliaLowering` vs `flisp`) and type-annotation soundness: user-written parameter type annotations must either be enforced or rejected as redundant.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via @opaque differential testing.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-502",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`JuliaLowering` rejects valid `Base.Experimental.@opaque function (xs...) ... end` (singleton vararg anonymous function) with `syntax: expected -> expression`",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.vst1",
+      "severity": "medium",
+      "category": "lowering_divergence",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both default `./usr/bin/julia` and in-tree `JuliaLowering`.",
+      "locations": [
+        "JuliaLowering/src/validation.jl:337-340"
+      ],
+      "mwe": "oc = Base.Experimental.@opaque function (xs...)\n    length(xs)\nend\noc(1, 2, 3)\n# Also fails with explicit type: Base.Experimental.@opaque Tuple{Vararg{Int}}->Int function (xs...); length(xs); end",
+      "observed": "`JuliaLowering` rejects both untyped and typed `@opaque function (xs...) ... end` with `syntax: expected -> expression`, whereas `flisp` lowers and executes both (returning `3` and `2`).",
+      "expected": "Accept `Base.Experimental.@opaque function (xs...) ... end`, matching `flisp` and non-vararg `Base.Experimental.@opaque function (x) ... end`.",
+      "suspected_root_cause": "`JuliaSyntax` unwraps singleton vararg tuples in anonymous `function` expressions (`function (xs...) body end` parses to `[:function [:... xs] body]`, see `syntax.jl:347` and `expr.jl:547`). `validation.jl:337` only matches `[:opaque_closure argt lb ub bool [:function [:tuple _...] body]]`, so `[:function [:... xs] body]` falls through to `vst1_lam`, which rejects anything without head `:->`.",
+      "contract_violated": "Differential parity law (`JuliaLowering` vs `flisp`) on valid public `Base.Experimental.@opaque` syntax.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via validation.jl audit and differential testing.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-503",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`JuliaLowering` regresses Julia #50563: rejects splatted default value on final optional positional parameter when followed by varargs (`function f(x = (1, 2)..., ys...)`)",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering._calldecl_positionals",
+      "severity": "medium",
+      "category": "lowering_divergence",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both default `./usr/bin/julia` and in-tree `JuliaLowering`.",
+      "locations": [
+        "JuliaLowering/src/validation.jl:756",
+        "JuliaLowering/src/validation.jl:811-813"
+      ],
+      "mwe": "function f(x = (1, 2)..., ys...)\n    (x, ys)\nend\nf() # flisp => (1, (2,)); JuliaLowering => LoweringError: splat only allowed on final positional default arg",
+      "observed": "`JuliaLowering` rejects `function f(x = (1, 2)..., ys...)` with `syntax: splat only allowed on final positional default arg`, whereas `flisp` accepts it and `f()` returns `(1, (2,))`.",
+      "expected": "Accept a splatted default on the final optional positional parameter even when followed by a vararg parameter, matching `flisp` and issue #50563.",
+      "suspected_root_cause": "`_calldecl_positionals` (`JuliaLowering/src/validation.jl:756`) computes `allow_val_splat = i == lastindex(params) && !is_known(va_ok)` instead of `i == lastindex(params)`, directly contradicting the comment on `vst1_pparam_and_default` (`validation.jl:811`: `allow_val_splat=true when this is the final optional param (even if there are varargs after it). See #50563`).",
+      "contract_violated": "Differential parity law (`JuliaLowering` vs `flisp`) for optional + vararg parameter lists (#50563).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "JuliaLang/julia#50563"
+        ],
+        "notes": "Wave 7E newly discovered via validation.jl audit and differential testing.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-504",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`JuliaLowering` accepts unnamed keyword parameters (`function f(; ::Int = 1)`, `function f(; ::Int)`, `(x; ::Int = 1) -> x`), synthesizing bogus keyword names literally named `#arg#`",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.vst1_param_kw",
+      "severity": "medium",
+      "category": "lowering_divergence",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both default `./usr/bin/julia` and in-tree `JuliaLowering`.",
+      "locations": [
+        "JuliaLowering/src/validation.jl:804-809",
+        "JuliaLowering/src/validation.jl:853-858"
+      ],
+      "mwe": "function f(; ::Int)\n    42\nend\nf(; var\"#arg#\" = 1) # returns 42 in JuliaLowering!\nf()                 # UndefKeywordError: keyword argument `#arg#` not assigned\n\nfunction g(; ::Int = 1, ::String = \"a\"); 1; end # silently accepted!\n# flisp rejects all of these with `syntax: malformed expression`.",
+      "observed": "`JuliaLowering` accepts unnamed typed keyword parameters (even multiple unnamed kwargs in the same signature) and synthesizes a public keyword argument literally named `#arg#`, callable via `f(; var\"#arg#\" = 1)`.",
+      "expected": "Reject unnamed keyword parameters at lowering time (matching `flisp`: `syntax: malformed expression`), since keyword arguments require a user-specified name.",
+      "suspected_root_cause": "`vst1_param_kw` (`JuliaLowering/src/validation.jl:853`) calls `vst1_param` (`validation.jl:804`), which accepts unnamed `[:(::) t]` intended only for positional arguments; desugaring then generates placeholder `#arg#` names in keyword position without rejecting them.",
+      "contract_violated": "Differential parity law (`JuliaLowering` vs `flisp`) and keyword-parameter syntax invariant: every keyword parameter must have an explicit identifier name.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via validation.jl audit and differential testing.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-505",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "Both `JuliaLowering` and `flisp` reject all `@label` / `@goto` and 1.14 labeled blocks/loops (`@label blk begin ... end`, `@label L for ... end`) inside `finally` blocks with spurious `label ... defined multiple times`",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.compile_try / JuliaLowering.renumber_assigned_ssavalues",
+      "severity": "medium",
+      "category": "semantic_bug",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both `JuliaLowering` and `flisp`.",
+      "locations": [
+        "JuliaLowering/src/linear_ir.jl:666-672",
+        "JuliaLowering/src/utils.jl:263-291",
+        "src/julia-syntax.scm:5220-5225"
+      ],
+      "mwe": "function f()\n    try\n        1\n    finally\n        @goto skip\n        @label skip\n    end\nend\n# Also fails for 1.14 labeled blocks/loops inside `finally`:\nfunction g()\n    try\n        1\n    finally\n        v = @label blk begin\n            break blk 42\n        end\n    end\nend",
+      "observed": "Both `JuliaLowering` and `flisp` reject any `@label` (whether `@goto`/`@label`, `@label blk begin ... end`, or `@label L for ... end`) defined inside a `finally` block with `syntax: label ... defined multiple times`.",
+      "expected": "Self-contained `@goto`/`@label` and labeled blocks/loops inside a `finally` block should lower and execute cleanly on both exceptional and non-exceptional paths.",
+      "suspected_root_cause": "`compile_try` (`JuliaLowering/src/linear_ir.jl:666-672`) emits `finally_block` twice (once on the exceptional path and once on the non-exceptional path), calling `renumber_assigned_ssavalues` (`utils.jl:263-291`) on the second copy. `renumber_assigned_ssavalues` renumbers SSA and `:typevar` bindings, but does not freshen `:symboliclabel`, `:symbolicgoto`, or `:symbolicblock` label names, causing the second copy to collide in `ctx.symbolic_jump_targets` / `ctx.symbolic_block_labels`.",
+      "contract_violated": "Control-flow compositionality law: any self-contained control-flow block (`@goto`/`@label`, `@label blk begin`, `@label L for`) valid in a function body must remain valid inside a `finally` block.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via finally-duplication stress tests.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-506",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "Both `JuliaLowering` and `flisp` reject valued `break` (`break blk val`, `break L val`, `break _ val`) whenever the enclosing `@label` block or labeled loop is in statement (non-value) position, leaking internal `loop-exit` label name",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.compile / JuliaLowering.emit_break",
+      "severity": "medium",
+      "category": "semantic_bug",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both `JuliaLowering` and `flisp` (requires v1.14 syntax version, default in `Main`).",
+      "locations": [
+        "JuliaLowering/src/linear_ir.jl:327-334",
+        "JuliaLowering/src/linear_ir.jl:810-814",
+        "src/julia-syntax.scm:5204-5210"
+      ],
+      "mwe": "function f()\n    log = Int[]\n    @label blk begin\n        break blk push!(log, 42)\n    end\n    return log\nend\n# LoweringError: syntax: break with value not allowed for label `blk`\n\nfunction g()\n    @label begin\n        break _ 42\n    end\n    return 1\nend\n# LoweringError: syntax: break with value not allowed for label `loop-exit`",
+      "observed": "Placing a `@label blk begin ... break blk val ... end`, `@label L for ... break L val ... end`, or `@label begin ... break _ val ... end` in statement (non-value) position fails lowering with `syntax: break with value not allowed for label ...` (and leaks the internal `loop-exit` name for anonymous `@label begin`), whereas assigning its result (`v = @label blk begin ... end`) succeeds.",
+      "expected": "Valued `break` must be allowed in statement position just as in value position, evaluating `val` for side effects and discarding the block's result.",
+      "suspected_root_cause": "When compiling `:symbolicblock` (`linear_ir.jl:810-814`), `result_var` is only allocated if `needs_value || in_tail_pos`, leaving `target.result_var === nothing` in statement position. `emit_break` (`linear_ir.jl:328-330`) conflates `isnothing(target.result_var)` with \"label forbids valued break\" (meant for `continue` targets) instead of distinguishing statement-position blocks from continue targets and compiling `ex[2]` for side effects.",
+      "contract_violated": "Expression-vs-statement uniformity law: any valid Julia expression must remain valid when evaluated in statement (discarded-value) position.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via linear_ir.jl symbolicblock audit.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-507",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`JuliaLowering` allows reserved identifiers `ccall` and `cglobal` as type names (`struct ccall`, `abstract type ccall`, `primitive type ccall 8`), creating uncallable types",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.vst1_typesig",
+      "severity": "low",
+      "category": "lowering_divergence",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both default `./usr/bin/julia` and in-tree `JuliaLowering`.",
+      "locations": [
+        "JuliaLowering/src/validation.jl:892-901"
+      ],
+      "mwe": "struct ccall; x::Int; end\nfieldnames(ccall) # (:x,) in JuliaLowering\nccall(1)          # syntax: too few arguments to ccall\n# Also accepted: `abstract type ccall end`, `primitive type ccall 8 end`, and same for `cglobal`.\n# flisp rejects all with `syntax: invalid assignment location \"ccall\"`.",
+      "observed": "`JuliaLowering` accepts `struct ccall`, `abstract type ccall end`, and `primitive type ccall 8 end` (and `cglobal`), binding the reserved identifier to a type whose default constructor `ccall(1)` can never be called normally.",
+      "expected": "Reject `ccall` and `cglobal` as type definition names (`ccall is a reserved identifier`), matching `flisp` and variable/function declarations.",
+      "suspected_root_cause": "`vst1_typesig` (`JuliaLowering/src/validation.jl:892-901`) validates the defined type name with `vst1_ident(vcx, st)` without `lhs=true`, skipping the `lhs && s in (\"ccall\", \"cglobal\")` reserved-identifier check in `_ident_str` (`validation.jl:569`).",
+      "contract_violated": "Differential parity law (`JuliaLowering` vs `flisp`) and reserved-identifier LHS invariant.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via validation.jl audit.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-508",
+      "wave": 7,
+      "wave_agent": "Wave 7E",
+      "title": "`typegroup` silently accepts duplicate struct names in the same block, overwriting the first type while attaching the dead first struct's inner constructors to the second struct (causing `invalid struct allocation` / mismatched `convert` errors)",
+      "component": "JuliaLowering",
+      "function": "JuliaLowering.expand_typegroup_def",
+      "severity": "medium",
+      "category": "invariant_violation",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer on both `JuliaLowering` and `flisp` (requires v1.14 syntax version, default in `Main`).",
+      "locations": [
+        "JuliaLowering/src/desugaring.jl:3737-3950"
+      ],
+      "mwe": "typegroup\n    struct A\n        x::String\n        A() = new(\"hi\")\n    end\n    struct A\n        y::String\n        z::String\n    end\nend\nA() # ERROR: invalid struct allocation!",
+      "observed": "Both `JuliaLowering` and `flisp` accept two `struct A` definitions inside the same `typegroup`, overwrite the local `TypeVar` placeholder and global `const A` binding in the same world age, and then attach the overwritten first struct's inner constructor `A() = new(\"hi\")` to the second `struct A` (which has two required fields `y::String, z::String`), so calling `A()` fails at runtime with `invalid struct allocation` (or `MethodError(convert, ...)` when field types differ).",
+      "expected": "Reject duplicate struct names within the same `typegroup` with a clear `LoweringError`.",
+      "suspected_root_cause": "`expand_typegroup_def` (`JuliaLowering/src/desugaring.jl:3751-3925`) never checks `struct_names` for duplicates. Step 2b overwrites the local `TypeVar` placeholder for `A`, step 2f emits two `:constdecl`s to `global_names` before `:latestworld`, and step 2g rewrites the first struct's `inner_defs` against `global_names[1]` (which resolves to the second `struct A`) despite incompatible arity/field types.",
+      "contract_violated": "Typegroup well-formedness invariant: struct names defined within a single `typegroup` must be pairwise distinct.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7E newly discovered via typegroup differential testing.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-509",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "3-argument `dot(x, H::UpperHessenberg, y)` crashes with `BoundsError` on every 1x1 `UpperHessenberg` matrix",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.dot(::AbstractVector, ::UpperHessenberg, ::AbstractVector)",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra/src/hessenberg.jl:386-395"
+      ],
+      "mwe": "using LinearAlgebra\ndot([1.0], UpperHessenberg([2.0;;]), [3.0]) # BoundsError([1.0], (2,))",
+      "observed": "Throws `BoundsError: attempt to access 1-element Vector{Float64} at index [2]` on any 1x1 `UpperHessenberg` matrix, while `dot([1.0], Matrix(UpperHessenberg([2.0;;])), [3.0])` returns `6.0`.",
+      "expected": "`dot(x, H, y) == dot(x, Matrix(H), y)` for all conformable sizes `m >= 0`, returning `dot(x[1], H[1,1], y[1])` when `m == 1`.",
+      "suspected_root_cause": "`hessenberg.jl:390-395` guards `iszero(m)` and returns early for `m == 0`, then unconditionally accesses `x[2]` and `H[2, 1]` on line 394 (`r += dot(x[2], H[2,1], y[1])`) without checking `m == 1` first.",
+      "contract_violated": "Structured-matrix homomorphism law: `dot(x, H, y) == dot(x, Matrix(H), y)` for all `m >= 0`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via stdlib structured-matrix laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-510",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`logabsdet` and `logdet` on `UpperHessenberg` throw `InexactError` on `Int`/`Complex{Int}` matrices and `MethodError` on `Rational` matrices (size >= 2)",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.logabsdet(::UpperHessenberg) / LinearAlgebra.logdet(::UpperHessenberg)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra/src/hessenberg.jl:361-383"
+      ],
+      "mwe": "using LinearAlgebra\nlogabsdet(UpperHessenberg([4 1; 2 5]))              # InexactError: Int64(3.342516087186934)\nlogdet(UpperHessenberg([4 1; 2 5]))                 # InexactError: Int64(3.342516087186934)\nlogabsdet(UpperHessenberg(Rational{Int}[4 1; 2 5])) # MethodError: givensAlgorithm(::Rational{Int}, ::Rational{Int})",
+      "observed": "Throws `InexactError` for `UpperHessenberg{Int}` and `UpperHessenberg{Complex{Int}}` and `MethodError(givensAlgorithm, ...)` for `UpperHessenberg{Rational{Int}}` whenever `size(H, 1) >= 2`, while `det(H)` and `logabsdet(Matrix(H))` succeed.",
+      "expected": "`logabsdet(H)` and `logdet(H)` promote working storage to `float(eltype(H))` and agree with `logabsdet(Matrix(H))` and `logdet(Matrix(H))`.",
+      "suspected_root_cause": "`hessenberg.jl:365-368` initializes `P = one(zero(eltype(H)) + \u03bc)` and `g = Vector{typeof(P)}(undef, m)` without promoting `eltype(H)` via `float(...)` (unlike `ldiv!(::UpperHessenberg, ...)` at line 229). Writing floating-point Givens-rotated entries back into `g::Vector{Int}` throws `InexactError`, and passing `Rational` elements to `givensAlgorithm` throws `MethodError`.",
+      "contract_violated": "Structured-matrix homomorphism law: `logabsdet(H) \u2248 logabsdet(Matrix(H))` and `logdet(H) \u2248 logdet(Matrix(H))` across numeric element types.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via stdlib structured-matrix laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-511",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`hessenberg(::UpperHessenberg)` crashes with `MethodError` for all sizes and element types",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.hessenberg(::UpperHessenberg)",
+      "severity": "medium",
+      "category": "missing_method",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra/src/hessenberg.jl:460",
+        "stdlib/LinearAlgebra/src/hessenberg.jl:504-508",
+        "stdlib/LinearAlgebra/src/hessenberg.jl:572-573"
+      ],
+      "mwe": "using LinearAlgebra\nhessenberg(UpperHessenberg([4.0 1.0; 2.0 5.0])) # MethodError: no method matching hessenberg!(::UpperHessenberg{Float64, Matrix{Float64}})",
+      "observed": "Throws `MethodError: no method matching hessenberg!(::UpperHessenberg{...})` on every `UpperHessenberg` matrix (0x0, 1x1, 2x2, n\u00d7n, real or complex), while `hessenberg(Matrix(H))` and `hessenberg` on `Diagonal`, `Bidiagonal`, `Tridiagonal`, `UpperTriangular`, `Symmetric`, and `Hermitian` all succeed.",
+      "expected": "`hessenberg(H::UpperHessenberg)` succeeds (either trivially returning `Q = I, H = copy(H)` or delegating to `hessenberg!`) and satisfies `Matrix(hessenberg(H)) \u2248 Matrix(H)`.",
+      "suspected_root_cause": "`hessenberg(A::AbstractMatrix)` calls `hessenberg!(eigencopy_oftype(A, eigtype(A)))` (`hessenberg.jl:572-573`). Line 460 overrides `eigencopy_oftype(H::UpperHessenberg, S)` to preserve the `UpperHessenberg` wrapper (for `eigen!`/`eigvals!`), but `hessenberg!` only has methods for `StridedMatrix` and `Symmetric`/`Hermitian`.",
+      "contract_violated": "Factorization idempotence / structured homomorphism law: `hessenberg(H)` must succeed and satisfy `Matrix(hessenberg(H)) \u2248 Matrix(H)`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via stdlib factorization laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-512",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`UpperHessenberg{Rational}` solves (`H \\ B` and `B / H`) silently corrupt exact `Rational` solutions into `Float64`-rounded rationals with ~2^54 denominators",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.ldiv!(::UpperHessenberg, ::AbstractVecOrMat) / LinearAlgebra.rdiv!(::AbstractMatrix, ::UpperHessenberg)",
+      "severity": "high",
+      "category": "data_corruption",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra/src/hessenberg.jl:181-188",
+        "stdlib/LinearAlgebra/src/hessenberg.jl:219-310"
+      ],
+      "mwe": "using LinearAlgebra\nH = UpperHessenberg(Rational{Int}[4 1; 2 5])\nb = Rational{Int}[1, 2]\nH \\ b        # Rational{Int64}[6004799503160661//36028797018963968, 3002399751580331//9007199254740992]\nMatrix(H) \\ b # Rational{Int64}[1//6, 1//3]\n# And in 2x2 matrix division, downstream exact comparison overflows Int64:\nU = UnitUpperTriangular(Rational{Int}[4//1 1//2; 2//3 5//1])\nH2 = UpperHessenberg(Rational{Int}[3//1 -1//2; 1//4 6//1])\n(U / H2) \u2248 (Matrix(U) / Matrix(H2)) # OverflowError",
+      "observed": "`H \\ b` returns a `Vector{Rational{Int64}}` whose entries are inexact `Float64`-rounded approximations (`6004799503160661//36028797018963968` instead of `1//6`) with huge power-of-two denominators, violating `H * (H \\ b) == b` and causing subsequent `Rational{Int64}` operations (even `isapprox` against `Matrix(U) / Matrix(H2)`) to throw `OverflowError`.",
+      "expected": "`H \\ b` either computes the exact `Rational` solution (`[1//6, 1//3]`) matching `Matrix(H) \\ b`, or returns a floating-point vector rather than silently converting rounded `Float64` values back into `Rational{Int64}`.",
+      "suspected_root_cause": "`matop_dest(\\, H, b)` allocates a `Vector{Rational{Int64}}` because `promote_op(\\, Rational{Int}, Rational{Int}) === Rational{Int}`, while `ldiv!(::UpperHessenberg, B)` (`hessenberg.jl:229-233`) performs Givens rotations in `Float64` (`float(eltype(H))`) and writes `Float64` results back into `X::Vector{Rational{Int64}}` via `convert(Rational{Int64}, ::Float64)`.",
+      "contract_violated": "Exact rational linear-solve homomorphism law: `H \\ b == Matrix(H) \\ b` and `H * (H \\ b) == b` for exact `Rational` operands.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via stdlib structured-matrix laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-513",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "Negative integer powers of singular `Diagonal` matrices silently return `Diagonal([Inf])` instead of throwing `SingularException`, disagreeing with `literal_pow` (`D^(-1)`) and `Matrix(D)^p`",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "Base.^(::Diagonal, ::Integer)",
+      "severity": "medium",
+      "category": "api_inconsistency",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra/src/diagonal.jl:335-337"
+      ],
+      "mwe": "using LinearAlgebra\nD = Diagonal([0.0])\nD^(-1)          # throws SingularException(1) via literal_pow -> inv(D)\np = -1; D^p     # returns Diagonal([Inf])!\nD^(-2)          # returns Diagonal([Inf])!\nMatrix(D)^(-2)  # throws SingularException(1)",
+      "observed": "Literal `D^(-1)` throws `SingularException(1)`, while non-literal `p = -1; D^p` and `D^(-2)` silently return `Diagonal([Inf])`, disagreeing with both `D^(-1)` and `Matrix(D)^p`.",
+      "expected": "`D^p` for negative integer `p` throws `SingularException` when `D` has a zero diagonal entry, matching `inv(D)`, literal `D^(-1)`, and `Matrix(D)^p`.",
+      "suspected_root_cause": "`diagonal.jl:335-337` defines `(^)(D::Diagonal, a::Integer) = Diagonal(D.diag .^ a)` without checking for zero diagonal entries when `a < 0`, whereas `Base.literal_pow(^, D, Val(-1))` dispatches to `inv(D)` which explicitly checks `iszero(di)` and throws `SingularException(i)`.",
+      "contract_violated": "Literal-power semantic equivalence (`D^(-1) === (let p = -1; D^p end)`) and structured-matrix homomorphism (`Matrix(D^p) == Matrix(D)^p`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via stdlib structured-matrix laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-514",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`exp` on `Symmetric{BigFloat}`, `Hermitian{BigFloat}`, and `SymTridiagonal{BigFloat}` crashes with `MethodError` on all sizes while `exp(Matrix(A))` succeeds",
+      "component": "Stdlib.LinearAlgebra",
+      "function": "LinearAlgebra.exp(::Union{Symmetric, Hermitian, SymTridiagonal})",
+      "severity": "medium",
+      "category": "missing_method",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/LinearAlgebra/src/symmetric.jl:883-888"
+      ],
+      "mwe": "using LinearAlgebra\nA = BigFloat[4 1; 1 5]\nexp(A)                                       # succeeds: 2x2 Matrix{BigFloat}\nexp(Symmetric(A))                            # MethodError: no method matching eigen!(::Symmetric{BigFloat, Matrix{BigFloat}}; ...)\nexp(Hermitian(A))                            # MethodError: no method matching eigen!(::Hermitian{BigFloat, Matrix{BigFloat}}; ...)\nexp(SymTridiagonal(BigFloat[4, 5], BigFloat[1])) # MethodError: no method matching eigen!(::SymTridiagonal{BigFloat, Vector{BigFloat}})",
+      "observed": "Calling `exp` on a `BigFloat` `Symmetric`, `Hermitian`, or `SymTridiagonal` matrix (even 0x0 or 1x1) throws `MethodError: no method matching eigen!(...)`, even though `exp(Matrix(S))` succeeds via scaling-and-squaring Pad\u00e9 approximation for `Matrix{BigFloat}`.",
+      "expected": "`exp(S)` succeeds and satisfies `Matrix(exp(S)) \u2248 exp(Matrix(S))` whenever `exp(Matrix(S))` is supported (falling back to dense `exp` when `eigen` is unavailable for `eltype(S)`).",
+      "suspected_root_cause": "`symmetric.jl:883` defines `exp(A::SelfAdjoint)` for all element types unconditionally via `F = eigen(A)` instead of restricting the eigendecomposition path to `BlasFloat` (or falling back to `exp(Matrix(A))` for non-BLAS float types like `BigFloat`).",
+      "contract_violated": "Structured-matrix homomorphism law: `Matrix(exp(S)) \u2248 exp(Matrix(S))` for supported matrix element types.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via stdlib structured-matrix laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-515",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`det`, `logdet`, and `logabsdet` on 0x0 `Symmetric{<:Complex, <:SparseMatrixCSC}` (and `lu` on 0x0 UMFPACK-dispatched `SparseMatrixCSC`) crash with `ArgumentError`",
+      "component": "Stdlib.SparseArrays",
+      "function": "LinearAlgebra.det / logdet / logabsdet(::Symmetric{<:Complex, <:SparseMatrixCSC}) and LinearAlgebra.lu(::SparseMatrixCSC)",
+      "severity": "medium",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/SparseArrays/src/solve.jl:706-739",
+        "stdlib/SuiteSparse/src/umfpack.jl:132"
+      ],
+      "mwe": "using SparseArrays, LinearAlgebra\ndet(Symmetric(spzeros(ComplexF64, 0, 0)))       # ArgumentError: the number of rows or columns of the matrix must be greater than zero\nlogdet(Symmetric(spzeros(ComplexF64, 0, 0)))    # ArgumentError\nlogabsdet(Symmetric(spzeros(ComplexF64, 0, 0))) # ArgumentError\nlu(spzeros(Float64, 0, 0))                      # ArgumentError (whereas lu(zeros(0, 0)) and lu(spzeros(BigFloat, 0, 0)) succeed)",
+      "observed": "`det`, `logdet`, and `logabsdet` on `Symmetric(spzeros(ComplexF64, 0, 0))` crash with `ArgumentError(\"the number of rows or columns of the matrix must be greater than zero\")`, even though `det(spzeros(ComplexF64, 0, 0)) == 1.0 + 0.0im`, `det(Hermitian(spzeros(ComplexF64, 0, 0))) == 1.0`, `det(Symmetric(spzeros(Float64, 0, 0))) == 1.0`, and `det(Symmetric(zeros(ComplexF64, 0, 0))) == 1.0 + 0.0im` all succeed. Likewise `lu(spzeros(Float64, 0, 0))` throws `ArgumentError` while `lu(spzeros(BigFloat, 0, 0))`, `qr(spzeros(0, 0))`, `cholesky(spzeros(0, 0))`, `ldlt(spzeros(0, 0))`, and `lu(zeros(0, 0))` all succeed.",
+      "expected": "0x0 sparse determinant queries return `1` / `(0, 1)` matching dense `Matrix(S)`, and `lu` handles 0x0 sparse matrices consistently across solvers.",
+      "suspected_root_cause": "`SparseArrays/src/solve.jl:735` routes `Symmetric{<:Complex, <:SparseMatrixCSC}` directly to `_symherm_lu(A)` (skipping `cholesky`, which handles 0x0), and UMFPACK (`SuiteSparse/src/umfpack.jl:132`) rejects `m == 0 || n == 0` with `UMFPACK_ERROR_n_nonpositive` without an early 0x0 guard in `_symherm_bysolver` or UMFPACK.",
+      "contract_violated": "Sparse-dense equivalence law on empty matrices: `det(S) == det(Matrix(S))`, `logabsdet(S) == logabsdet(Matrix(S))`, and `lu(S)` consistency across eltypes.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via sparse-dense equivalence laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-516",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`Dates.CompoundPeriod` ordering (`<`, `isless`, `sort`) overflows `Int64` in `tons` at ~292 years (making positive periods `< Day(0)`) and loses `Float64` precision at ~105 days (violating trichotomy)",
+      "component": "Stdlib.Dates",
+      "function": "Base.isless(::Dates.CompoundPeriod, ::Dates.CompoundPeriod) / Dates.tons",
+      "severity": "high",
+      "category": "ordering-violation-and-overflow",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Dates/src/periods.jl:449-465"
+      ],
+      "mwe": "using Dates\n(Day(106_752) + Hour(1)) < Day(0) # true! (Int64 overflow in tons(::Day) at 292 years)\nsort([Day(0) + Hour(0), Day(106_752) + Hour(1)]) # puts 106752 days, 1 hour BEFORE empty period!\na = Day(1000) + Nanosecond(1); b = Day(1000) + Nanosecond(2)\n(a < b, b < a, a == b) # (false, false, false) \u2014 violates trichotomy!",
+      "observed": "`(Day(106_752) + Hour(1)) < Day(0)` evaluates to `true`, `sort` places 292-year positive periods before zero, and for periods >= 105 days (`> 2^53` ns) distinct fixed-period `CompoundPeriod`s like `Day(1000) + Nanosecond(1)` and `Day(1000) + Nanosecond(2)` satisfy `!(a < b) && !(b < a) && a != b`.",
+      "expected": "Ordering of `CompoundPeriod` must not silently invert sign via `Int64` overflow for ~292-year durations, and fixed-period `CompoundPeriod` ordering must be consistent with equality without `Float64` precision collapse.",
+      "suspected_root_cause": "`stdlib/Dates/src/periods.jl:451,462-465` defines `isless(x::CompoundPeriod, y::CompoundPeriod) = tons(x) < tons(y)` where `tons(c::CompoundPeriod)` sums `convert(Float64, tons(p))`. For `Day(106_752)`, `tons(::Day)` computes `86_400_000_000_000 * 106_752` in signed `Int64`, wrapping past `typemax(Int64)` to a large negative value before converting to `Float64`. Furthermore, summing in `Float64` (53-bit significand) collapses nanosecond differences once totals exceed `2^53` ns (~104.25 days).",
+      "contract_violated": "Strict weak order & monotonicity laws for `Period`/`CompoundPeriod`: positive periods must satisfy `p > Day(0)` and distinct fixed periods must satisfy trichotomy (`a < b || b < a || a == b`).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via Dates algebraic & ordering laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-517",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`Printf` `%#s` under-pads field width by 1 character for every argument that is neither `AbstractString` nor `Symbol`",
+      "component": "Stdlib.Printf",
+      "function": "Printf.fmt(::Any, ::Any, ::Any, ::Printf.Spec{<:Printf.Strings})",
+      "severity": "medium",
+      "category": "spec_violation",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Printf/src/Printf.jl:348",
+        "stdlib/Printf/src/Printf.jl:357-365"
+      ],
+      "mwe": "using Printf\n@sprintf(\"%#5s\", 42)    # \"  42\" (textwidth 4, expected 5: \"   42\")\n@sprintf(\"%-#5s\", 42)   # \"42  \" (textwidth 4, expected 5: \"42   \")\n@sprintf(\"%#5s\", true)  # \"true\" (textwidth 4, expected 5: \" true\")\n@sprintf(\"%#6s\", 3.14)  # \" 3.14\" (textwidth 5, expected 6: \"  3.14\")",
+      "observed": "When `#` is used with `%s` and a minimum field width `w`, every non-`AbstractString`, non-`Symbol` argument (e.g., `Int`, `Float64`, `Bool`, structs) produces output of width `w - 1` instead of `w`.",
+      "expected": "`textwidth(@sprintf(\"%#<w>s\", arg)) >= w` for all arguments `arg` and widths `w >= 0`.",
+      "suspected_root_cause": "`stdlib/Printf/src/Printf.jl:348` computes `slen = textwidth(str)::Int + (hash ? arg isa AbstractString ? 2 : 1 : 0)`, unconditionally adding `+1` for any non-`AbstractString` argument as if it were a `Symbol` prefixed with `':'`. However, lines 357-365 only emit a prefix character when `arg isa Symbol` or `arg isa AbstractString`, leaving `slen` inflated by 1 and reducing padding by 1 for all other types.",
+      "contract_violated": "Printf minimum field width law: `textwidth(format(Format(\"%#<w>s\"), arg)) >= w`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via Printf formatting laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-518",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`Printf` `%x`, `%X`, and `%o` on `AbstractFloat` silently format in base 10 (`%f`) instead of hexadecimal/octal",
+      "component": "Stdlib.Printf",
+      "function": "Printf.fmt(::Any, ::Any, ::AbstractFloat, ::Printf.Spec{<:Printf.Ints})",
+      "severity": "medium",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Printf/src/Printf.jl:64-65",
+        "stdlib/Printf/src/Printf.jl:390-391"
+      ],
+      "mwe": "using Printf\n@sprintf(\"%x\", 16.0)   # \"16\" (base 10 instead of hex \"10\")\n@sprintf(\"%#x\", 16.0)  # \"16.\" (decimal point instead of \"0x10\")\n@sprintf(\"%X\", 255.0)  # \"255\" (base 10 instead of hex \"FF\")\n@sprintf(\"%o\", 8.0)    # \"8\" (not even a valid octal digit!)",
+      "observed": "Formatting an `AbstractFloat` with `%x`, `%X`, or `%o` silently emits a base-10 decimal integer (and with `#`, appends a trailing decimal point like `\"16.\"` and `\"8.\"`), even emitting invalid octal digits `'8'`/`'9'` for `%o`.",
+      "expected": "`%x`/`%X`/`%o` either format in base 16 / base 8 (e.g., matching `round(Integer, x)` or throwing an error for non-integer floats), never silently emitting base-10 output under a hex/octal specifier.",
+      "suspected_root_cause": "`stdlib/Printf/src/Printf.jl:390-391` dispatches `fmt(buf, pos, arg::AbstractFloat, spec::Spec{T}) where {T <: Ints}` to `floatfmt(spec)` (line 64-65), which unconditionally rewrites `T` to `Val{'f'}` with precision 0. While that works for base-10 `%d`/`%i`/`%u`, `Ints` also includes `Val{'x'}`, `Val{'X'}`, and `Val{'o'}`, silently discarding the requested radix.",
+      "contract_violated": "Printf radix contract: `%x`/`%X` output must be hexadecimal and `%o` output must contain only octal digits `0`-`7`.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via Printf formatting laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-519",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`Statistics.cor(X::AbstractMatrix)` unconditionally overwrites the diagonal with `1.0` in `cov2cor!`, returning `1.0` for `NaN`, `Inf`, constant, 1-row, and 0-row columns and disagreeing with `cor(X, copy(X))`",
+      "component": "Stdlib.Statistics",
+      "function": "Statistics.cor(::AbstractMatrix) / Statistics.cov2cor!(::AbstractMatrix)",
+      "severity": "high",
+      "category": "wrong_result",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer.",
+      "locations": [
+        "stdlib/Statistics/src/Statistics.jl:644-657"
+      ],
+      "mwe": "using Statistics\ncor([NaN 1.0; NaN 2.0])   # [1.0 NaN; NaN 1.0], whereas cor(X, copy(X)) has NaN at [1,1]\ncor([5.0 1.0; 5.0 2.0])   # [1.0 NaN; NaN 1.0], whereas cor(X, copy(X)) has NaN at [1,1]\ncor([1.0 2.0])            # [1.0 NaN; NaN 1.0], whereas cor(X, copy(X)) is fill(NaN, 2, 2)\ncor(zeros(0, 2))          # [1.0 NaN; NaN 1.0], whereas cor(X, copy(X)) is fill(NaN, 2, 2)",
+      "observed": "1-argument `cor(X)` (and aliased `cor(X, X)`) returns `1.0` on every diagonal entry `[j, j]` even when column `j` is constant (zero variance), contains `NaN` or `Inf`, has only 1 observation, or has 0 observations. In all these cases `cor(X, copy(X))` and `cor(X[:, j], copy(X[:, j]))` return `NaN`.",
+      "expected": "`cor(X)[j, j]` equals `NaN` whenever the variance of column `j` is `0`, `NaN`, or `Inf`, matching `cor(X, copy(X))[j, j]`.",
+      "suspected_root_cause": "`stdlib/Statistics/src/Statistics.jl:652` in the 1-matrix `cov2cor!(C, xsd)` method unconditionally executes `C[j,j] = oneunit(T)` without checking whether `xsd[j]` is zero, `NaN`, or `Inf` (unlike the 2-matrix `cov2cor!(C, xsd, ysd)` method on line 686 which computes `C[i,j] / (x * y)`).",
+      "contract_violated": "Correlation self-consistency law: `cor(X) === cor(X, copy(X))` (up to floating-point rounding) and `cor(X)[j, j]` must be `NaN` for zero-variance, `NaN`, `Inf`, or empty columns.",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [
+          "BUG-090"
+        ],
+        "notes": "Wave 7F newly discovered: distinct root cause in `cov2cor!(::AbstractMatrix)` (1-arg matrix `cor(X)`), whereas BUG-090 covered the vector `cor(x::AbstractVector)` shortcut.",
+        "last_checked": "2027-01-02"
+      }
+    },
+    {
+      "id": "BUG-520",
+      "wave": 7,
+      "wave_agent": "Wave 7F",
+      "title": "`Tar.extract(..., copy_symlinks=true)` crashes with unconditional `StackOverflowError` on any tarball containing a cyclic symlink in a path prefix",
+      "component": "Stdlib.Tar",
+      "function": "Tar.extract / Tar.link_target",
+      "severity": "high",
+      "category": "crash",
+      "api_surface": "public",
+      "api_surface_notes": "Live-verified public-API reproducer using only `Tar.create` and `Tar.extract`.",
+      "locations": [
+        "stdlib/Tar/src/extract.jl:204-230"
+      ],
+      "mwe": "using Tar\nmktempdir() do d\n    src = joinpath(d, \"src\"); mkdir(src)\n    symlink(\"a/x\", joinpath(src, \"a\"))\n    tar = joinpath(d, \"cycle.tar\")\n    Tar.create(src, tar)\n    Tar.extract(tar, joinpath(d, \"dst\"); copy_symlinks=true) # StackOverflowError!\nend",
+      "observed": "Infinitely recurses in `Tar.link_target` and crashes with `StackOverflowError` (printing `Warning: detected a stack overflow; program state may be corrupted, so further execution might be unreliable.`). Triggers on any self-cyclic (`a -> a/x`) or mutually cyclic (`a -> b/x`, `b -> a/y`) symlink when `copy_symlinks=true` (which is the default on Windows when symlinks are unavailable).",
+      "expected": "`Tar.extract(..., copy_symlinks=true)` detects symlink cycles during intermediate prefix resolution and skips/handles them cleanly without `StackOverflowError`, just as `follow_symlink_chain` already handles direct symlink cycles.",
+      "suspected_root_cause": "`stdlib/Tar/src/extract.jl:218-224` (`link_target`) recursively resolves symlink path prefixes via `prefix = link_target(paths, prefix, what)` without tracking visited paths (`seen` set), so any symlink whose target traverses through itself (or a cycle of symlinks) as a directory prefix recurses infinitely before `follow_symlink_chain` is ever reached.",
+      "contract_violated": "Tar extraction termination & safety law: `Tar.extract` must terminate without `StackOverflowError` on any valid tarball produced by `Tar.create` (including arbitrary symlink graphs).",
+      "dev_status": {
+        "status": "unfixed",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": null
+      },
+      "upstream_tracking": {
+        "known_issue": null,
+        "open_prs": [],
+        "keno_ai_bugs_list": false,
+        "keno_branch": null,
+        "related_issues": [],
+        "notes": "Wave 7F newly discovered via Tar extraction safety laws; pending upstream issue sweep.",
+        "last_checked": "2027-01-02"
+      }
     }
   ],
   "fix_branches": [
