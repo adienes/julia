@@ -731,36 +731,42 @@ end
     @modifies a
     @ensures length(a) == @old(length(a)) + 1
     @ensures !isempty(a)
+    @ensures a[end] === item
 end
 
 @axiom Base.push!(a::Vector{Any}, x) begin
     @modifies a
     @ensures length(a) == @old(length(a)) + 1
     @ensures !isempty(a)
+    @ensures a[end] === x
 end
 
 @axiom Base._pushfirst!(a::Vector{T}, item::T) where {T} begin
     @modifies a
     @ensures length(a) == @old(length(a)) + 1
     @ensures !isempty(a)
+    @ensures a[1] === item
 end
 
 @axiom Base.pushfirst!(a::Vector{Any}, x) begin
     @modifies a
     @ensures length(a) == @old(length(a)) + 1
     @ensures !isempty(a)
+    @ensures a[1] === x
 end
 
 @axiom Base.pop!(a::Vector) begin
     @requires !isempty(a)
     @modifies a
     @ensures length(a) == @old(length(a)) - 1
+    @ensures r -> r === @old(a[end])
 end
 
 @axiom Base.popfirst!(a::Vector) begin
     @requires !isempty(a)
     @modifies a
     @ensures length(a) == @old(length(a)) - 1
+    @ensures r -> r === @old(a[1])
 end
 
 @axiom Base.empty!(a::Vector) begin

@@ -14,7 +14,13 @@ using ..Compiler: IRCode, CFG, BasicBlock, SSAValue, Argument, PhiNode, PiNode,
                   IR_FLAG_INBOUNDS, IR_FLAG_EFFECT_FREE, IR_FLAG_NOTHROW,
                   has_flag, block_for_inst, argextype, singleton_type, widenconst,
                   get_ci_mi, decode_effects, construct_domtree, dominates,
-                  NativeInterpreter, typeinf_ircode, userefs
+                  AbstractInterpreter, NativeInterpreter,
+                  CachedMethodTable, InternalMethodTable, InferenceCache,
+                  InferenceParams, OptimizationParams, CallInfo,
+                  MethodCallResult, StmtInfo, AbsIntState,
+                  hasgenerator, may_invoke_generator,
+                  typeinf_ircode, userefs
+using ..Compiler: Compiler as CC
 using ..IRShow: buildLineInfoNode
 
 @inline _contracts_mod() = Base.Experimental.Contracts
@@ -22,6 +28,73 @@ using ..IRShow: buildLineInfoNode
 function _contract_of(m::Method; world::UInt=Base.get_world_counter())
     isdefined(Base.Experimental, :Contracts) || return nothing
     return _contracts_mod().contract_of(m; world=world)
+end
+
+struct _ContractsCacheOwner end
+
+struct _ContractsCodeCache
+    dict::IdDict{Core.MethodInstance, Core.CodeInstance}
+end
+_ContractsCodeCache() = _ContractsCodeCache(IdDict{Core.MethodInstance, Core.CodeInstance}())
+
+CC.get(cache::_ContractsCodeCache, mi::Core.MethodInstance, default) = get(cache.dict, mi, default)
+CC.getindex(cache::_ContractsCodeCache, mi::Core.MethodInstance) = getindex(cache.dict, mi)
+CC.haskey(cache::_ContractsCodeCache, mi::Core.MethodInstance) = haskey(cache.dict, mi)
+CC.setindex!(cache::_ContractsCodeCache, ci::Core.CodeInstance, mi::Core.MethodInstance) = setindex!(cache.dict, ci, mi)
+
+# Ephemeral `AbstractInterpreter` for modular contract verification: keeps callees with a
+# registered `@contract` or `@axiom` as explicit `:invoke` boundaries instead of inlining
+# or concrete-evaluating them, while leaving uncontracted callees (and `@propagate_inbounds`
+# helpers) to inline normally. Uses a per-context ephemeral cache to avoid global cache
+# pollution, stale cache entries when contracts are attached, and cross-thread contention.
+struct ContractsInterpreter <: AbstractInterpreter
+    world::UInt
+    method_table::CachedMethodTable{InternalMethodTable}
+    inf_cache::InferenceCache
+    code_cache::_ContractsCodeCache
+    inf_params::InferenceParams
+    opt_params::OptimizationParams
+end
+
+function ContractsInterpreter(world::UInt = Base.get_world_counter())
+    curr_max_world = Base.get_world_counter()
+    if world == typemax(UInt)
+        world = curr_max_world
+    end
+    mt = CachedMethodTable(InternalMethodTable(world))
+    return ContractsInterpreter(world, mt, InferenceCache(), _ContractsCodeCache(),
+                                InferenceParams(), OptimizationParams())
+end
+
+CC.InferenceParams(interp::ContractsInterpreter) = interp.inf_params
+CC.OptimizationParams(interp::ContractsInterpreter) = interp.opt_params
+CC.get_inference_world(interp::ContractsInterpreter) = interp.world
+CC.get_inference_cache(interp::ContractsInterpreter) = interp.inf_cache
+CC.cache_owner(::ContractsInterpreter) = _ContractsCacheOwner()
+CC.code_cache(interp::ContractsInterpreter) = interp.code_cache
+CC.method_table(interp::ContractsInterpreter) = interp.method_table
+CC.may_discard_trees(::ContractsInterpreter) = false
+
+function CC.src_inlining_policy(interp::ContractsInterpreter, mi::Core.MethodInstance,
+                                @nospecialize(src), @nospecialize(info::CallInfo), stmt_flag::UInt32)
+    if mi.def isa Method
+        if hasgenerator(mi) && !may_invoke_generator(mi)
+            return false
+        end
+        if _contract_of(mi.def::Method; world=interp.world) !== nothing
+            return false
+        end
+    end
+    return CC.src_inlining_policy(interp, src, info, stmt_flag)
+end
+
+function CC.bail_out_const_call(interp::ContractsInterpreter, result::MethodCallResult,
+                                si::StmtInfo, match::Core.MethodMatch, sv::AbsIntState)
+    if _contract_of(match.method; world=interp.world) !== nothing
+        return true
+    end
+    return Base.@invoke CC.bail_out_const_call(interp::AbstractInterpreter, result::MethodCallResult,
+                                               si::StmtInfo, match::Core.MethodMatch, sv::AbsIntState)
 end
 
 function _callable_name(@nospecialize(f))
@@ -32,14 +105,15 @@ end
 
 function _get_ircode(@nospecialize(f), @nospecialize(argtypes::Tuple);
                      optimize_until::Union{Int, String, Nothing}=nothing,
-                     world::UInt=Base.get_world_counter())
-    return Base.code_ircode(f, argtypes; interp=NativeInterpreter(world), optimize_until=optimize_until)
+                     world::UInt=Base.get_world_counter(),
+                     interp::AbstractInterpreter=NativeInterpreter(world))
+    return Base.code_ircode(f, argtypes; interp=interp, optimize_until=optimize_until)
 end
 
 function _get_ircode_for_mi(mi::Core.MethodInstance;
                             optimize_until::Union{Int, String, Nothing}=nothing,
-                            world::UInt=Base.get_world_counter())
-    interp = NativeInterpreter(world)
+                            world::UInt=Base.get_world_counter(),
+                            interp::AbstractInterpreter=NativeInterpreter(world))
     res = typeinf_ircode(interp, mi, optimize_until)
     res === nothing && return nothing
     return res # Pair{IRCode, Any}
@@ -76,6 +150,7 @@ end
 
 struct VerifyContext
     world::UInt
+    interp::ContractsInterpreter
     verify_stack::Set{Tuple{Method, Tuple}}
     memo::Dict{Tuple{Method, Tuple}, VerificationReport}
     hit_cycle::Base.RefValue{Bool}
@@ -86,7 +161,8 @@ end
 function VerifyContext(; world::UInt=Base.get_world_counter(),
                          z3_path::String=_find_z3(),
                          timeout_ms::Int=2000)
-    return VerifyContext(world, Set{Tuple{Method, Tuple}}(),
+    return VerifyContext(world, ContractsInterpreter(world),
+                         Set{Tuple{Method, Tuple}}(),
                          Dict{Tuple{Method, Tuple}, VerificationReport}(),
                          Ref(false), z3_path, timeout_ms)
 end
@@ -149,14 +225,22 @@ end
 
 const _Z3_PRELUDE = """
 (set-option :produce-models true)
-(define-fun wrap64 ((x Int)) Int (- (mod (+ x 9223372036854775808) 18446744073709551616) 9223372036854775808))
-(define-fun wrap32 ((x Int)) Int (- (mod (+ x 2147483648) 4294967296) 2147483648))
-(define-fun wrap16 ((x Int)) Int (- (mod (+ x 32768) 65536) 32768))
-(define-fun wrap8  ((x Int)) Int (- (mod (+ x 128) 256) 128))
+(define-fun wrap64  ((x Int)) Int (- (mod (+ x 9223372036854775808) 18446744073709551616) 9223372036854775808))
+(define-fun wrap32  ((x Int)) Int (- (mod (+ x 2147483648) 4294967296) 2147483648))
+(define-fun wrap16  ((x Int)) Int (- (mod (+ x 32768) 65536) 32768))
+(define-fun wrap8   ((x Int)) Int (- (mod (+ x 128) 256) 128))
+(define-fun uwrap64 ((x Int)) Int (mod x 18446744073709551616))
+(define-fun uwrap32 ((x Int)) Int (mod x 4294967296))
+(define-fun uwrap16 ((x Int)) Int (mod x 65536))
+(define-fun uwrap8  ((x Int)) Int (mod x 256))
 (define-fun u64 ((x Int)) Int (ite (>= x 0) x (+ x 18446744073709551616)))
 (define-fun u32 ((x Int)) Int (ite (>= x 0) x (+ x 4294967296)))
 (define-fun u16 ((x Int)) Int (ite (>= x 0) x (+ x 65536)))
 (define-fun u8  ((x Int)) Int (ite (>= x 0) x (+ x 256)))
+(define-fun s64 ((x Int)) Int (ite (< x 9223372036854775808) x (- x 18446744073709551616)))
+(define-fun s32 ((x Int)) Int (ite (< x 2147483648) x (- x 4294967296)))
+(define-fun s16 ((x Int)) Int (ite (< x 32768) x (- x 65536)))
+(define-fun s8  ((x Int)) Int (ite (< x 128) x (- x 256)))
 (define-fun sdiv_t ((a Int) (b Int)) Int (ite (>= a 0) (ite (>= b 0) (div a b) (- (div a (- b)))) (ite (>= b 0) (- (div (- a) b)) (div (- a) (- b)))))
 (declare-fun mem_len (Int) Int)
 (declare-fun mem_ptr (Int) Int)
@@ -750,6 +834,7 @@ struct SymVal
     kind::Symbol      # :int | :bool | :arr | :mem | :tuple | :struct | :memref | :unknown
     expr::String
     bits::Int         # bit width for :int (8, 16, 32, 64), 0 otherwise
+    is_unsigned::Bool # true for UInt8/UInt16/UInt32/UInt64 (domain [0, 2^bits-1])
     const_val::Union{Nothing, Int128}
     eltype::Any
     ndims::Int        # for :arr (1, 2, ...), 0 otherwise
@@ -759,36 +844,33 @@ struct SymVal
     ref_off::String   # for :memref: SMT expr of 1-based absolute element offset in Memory
 end
 
-sym_int(expr::String, bits::Int=64, cv::Union{Nothing, Int128}=nothing) =
-    SymVal(:int, expr, bits, cv, nothing, 0, nothing, nothing, "", "")
-sym_bool(expr::String) = SymVal(:bool, expr, 0, nothing, nothing, 0, nothing, nothing, "", "")
-sym_arr(expr::String, @nospecialize(elT)=Any, nd::Int=1) = SymVal(:arr, expr, 0, nothing, elT, nd, nothing, nothing, "", "")
-sym_mem(expr::String, @nospecialize(elT)=Any) = SymVal(:mem, expr, 0, nothing, elT, 1, nothing, nothing, "", "")
-sym_tuple(fields::Vector{SymVal}) = SymVal(:tuple, "", 0, nothing, nothing, 0, fields, nothing, "", "")
-sym_struct(fields::Vector{SymVal}, fnames::Vector{Symbol}) = SymVal(:struct, "", 0, nothing, nothing, 0, fields, fnames, "", "")
-sym_memref(mem::String, off::String, @nospecialize(elT)=Any) = SymVal(:memref, "", 0, nothing, elT, 0, nothing, nothing, mem, off)
-sym_unknown() = SymVal(:unknown, "", 0, nothing, nothing, 0, nothing, nothing, "", "")
+sym_int(expr::String, bits::Int=64, cv::Union{Nothing, Int128}=nothing; is_unsigned::Bool=false) =
+    SymVal(:int, expr, bits, is_unsigned, cv, nothing, 0, nothing, nothing, "", "")
+sym_bool(expr::String) = SymVal(:bool, expr, 0, false, nothing, nothing, 0, nothing, nothing, "", "")
+sym_arr(expr::String, @nospecialize(elT)=Any, nd::Int=1) = SymVal(:arr, expr, 0, false, nothing, elT, nd, nothing, nothing, "", "")
+sym_mem(expr::String, @nospecialize(elT)=Any) = SymVal(:mem, expr, 0, false, nothing, elT, 1, nothing, nothing, "", "")
+sym_tuple(fields::Vector{SymVal}) = SymVal(:tuple, "", 0, false, nothing, nothing, 0, fields, nothing, "", "")
+sym_struct(fields::Vector{SymVal}, fnames::Vector{Symbol}) = SymVal(:struct, "", 0, false, nothing, nothing, 0, fields, fnames, "", "")
+sym_memref(mem::String, off::String, @nospecialize(elT)=Any) = SymVal(:memref, "", 0, false, nothing, elT, 0, nothing, nothing, mem, off)
+sym_unknown() = SymVal(:unknown, "", 0, false, nothing, nothing, 0, nothing, nothing, "", "")
 
-function _canonical_signed(val::Integer, bits::Int)
-    val isa Int64  && return Int128(val)
-    val isa Int32  && return Int128(val)
-    val isa Int16  && return Int128(val)
-    val isa Int8   && return Int128(val)
-    val isa UInt64 && return Int128(reinterpret(Int64, val))
-    val isa UInt32 && return Int128(reinterpret(Int32, val))
-    val isa UInt16 && return Int128(reinterpret(Int16, val))
-    val isa UInt8  && return Int128(reinterpret(Int8, val))
-    return Int128(val)
-end
-
-function int_lit(val::Integer, bits::Int=64)
-    s = _canonical_signed(val, bits)
-    return s < 0 ? "(- $(abs(s)))" : string(s)
+function int_lit(val::Int128)
+    return val < 0 ? "(- $(abs(val)))" : string(val)
 end
 
 _wrap_fn(bits::Int) = bits == 64 ? "wrap64" : bits == 32 ? "wrap32" : bits == 16 ? "wrap16" : "wrap8"
+_uwrap_fn(bits::Int) = bits == 64 ? "uwrap64" : bits == 32 ? "uwrap32" : bits == 16 ? "uwrap16" : "uwrap8"
+_wrap_for(bits::Int, is_unsigned::Bool) = is_unsigned ? _uwrap_fn(bits) : _wrap_fn(bits)
 _u_fn(bits::Int) = bits == 64 ? "u64" : bits == 32 ? "u32" : bits == 16 ? "u16" : "u8"
+_s_fn(bits::Int) = bits == 64 ? "s64" : bits == 32 ? "s32" : bits == 16 ? "s16" : "s8"
 _lshr_u_fn(bits::Int) = bits == 64 ? "bvlshr_u_64" : bits == 32 ? "bvlshr_u_32" : bits == 16 ? "bvlshr_u_16" : "bvlshr_u_8"
+
+_as_signed(sv::SymVal) = sv.is_unsigned ? "($(_s_fn(sv.bits)) $(sv.expr))" : sv.expr
+_as_unsigned(sv::SymVal) = sv.is_unsigned ? sv.expr : "($(_u_fn(sv.bits)) $(sv.expr))"
+function _cast_signedness(expr::String, bits::Int, from_unsigned::Bool, to_unsigned::Bool)
+    from_unsigned == to_unsigned && return expr
+    return to_unsigned ? "($(_u_fn(bits)) $expr)" : "($(_s_fn(bits)) $expr)"
+end
 
 function _signed_bounds(bits::Int)
     bits == 64 ? ("(- 9223372036854775808)", "9223372036854775807") :
@@ -797,11 +879,23 @@ function _signed_bounds(bits::Int)
                  ("(- 128)", "127")
 end
 
-function _int_bits(@nospecialize(T))
-    T === Int64 || T === UInt64 ? 64 :
-    T === Int32 || T === UInt32 ? 32 :
-    T === Int16 || T === UInt16 ? 16 :
-    T === Int8  || T === UInt8  ? 8 : 0
+function _unsigned_bounds(bits::Int)
+    bits == 64 ? ("0", "18446744073709551615") :
+    bits == 32 ? ("0", "4294967295") :
+    bits == 16 ? ("0", "65535") :
+                 ("0", "255")
+end
+
+function _int_type_info(@nospecialize(T))
+    T === Int64  && return (64, false)
+    T === UInt64 && return (64, true)
+    T === Int32  && return (32, false)
+    T === UInt32 && return (32, true)
+    T === Int16  && return (16, false)
+    T === UInt16 && return (16, true)
+    T === Int8   && return (8,  false)
+    T === UInt8  && return (8,  true)
+    return (0, false)
 end
 
 function _max_elems_for_eltype(@nospecialize(elT))
@@ -887,11 +981,11 @@ function fresh_name!(enc::SMTEncoder, base::AbstractString)
     return string(enc.prefix, "_", base, "_", enc.counter)
 end
 
-function fresh_int!(enc::SMTEncoder, base::AbstractString, bits::Int=64)
+function fresh_int!(enc::SMTEncoder, base::AbstractString, bits::Int=64, is_unsigned::Bool=false)
     nm = fresh_name!(enc, base)
     z3_send!(enc.z3, "(declare-const $nm Int)")
     if bits > 0
-        lo, hi = _signed_bounds(bits)
+        lo, hi = is_unsigned ? _unsigned_bounds(bits) : _signed_bounds(bits)
         z3_send!(enc.z3, "(assert (and (>= $nm $lo) (<= $nm $hi)))")
     end
     return nm
@@ -927,7 +1021,7 @@ function _assert_arr_invariants!(enc::SMTEncoder, reach::String, heap::HeapState
     oe = "(select $(heap.arr_off) $ae)"
     le = "(select $(heap.arr_len) $ae)"
     max_e = _max_elems_for_eltype(a.eltype)
-    assume!(enc, reach, "(and (>= $oe 1) (>= $le 0) (<= $le $max_e) (>= (mem_len $me) 0) (<= (mem_len $me) $max_e) (<= (+ $oe (- $le 1)) (mem_len $me)))")
+    assume!(enc, reach, "(and (>= $oe 1) (>= $le 0) (<= $le $max_e) (>= (mem_len $me) 0) (<= (mem_len $me) $max_e) (>= (mem_ptr $me) 0) (<= (mem_ptr $me) 18446744073709551615) (<= (+ $oe (- $le 1)) (mem_len $me)))")
     if a.ndims == 1
         assume!(enc, reach, "(= (select (select $(heap.arr_dim) $ae) 1) $le)")
     elseif a.ndims == 2
@@ -957,7 +1051,7 @@ end
 function register_memory!(enc::SMTEncoder, m::SymVal, label::String, reach::String;
                           is_fresh::Bool=false, fresh_len_expr::String="")
     max_e = _max_elems_for_eltype(m.eltype)
-    assume!(enc, reach, "(and (>= (mem_len $(m.expr)) 0) (<= (mem_len $(m.expr)) $max_e))")
+    assume!(enc, reach, "(and (>= (mem_len $(m.expr)) 0) (<= (mem_len $(m.expr)) $max_e) (>= (mem_ptr $(m.expr)) 0) (<= (mem_ptr $(m.expr)) 18446744073709551615))")
     for (pm, _) in enc.memories
         if is_fresh
             # Empty `Memory{T}(undef, 0)` may share a singleton empty instance! Only non-empty fresh memories are distinct.
@@ -1031,11 +1125,11 @@ function _make_sym_for_type!(enc::SMTEncoder, @nospecialize(T), label::String, h
         !enc.is_predicate && push!(enc.model_vars, (label, nm, 0))
         return sym_bool(nm)
     end
-    bits = _int_bits(WT)
+    bits, is_u = _int_type_info(WT)
     if bits > 0
-        nm = fresh_int!(enc, label, bits)
+        nm = fresh_int!(enc, label, bits, is_u)
         !enc.is_predicate && push!(enc.model_vars, (label, nm, bits))
-        return sym_int(nm, bits)
+        return sym_int(nm, bits; is_unsigned=is_u)
     end
     if WT isa DataType && WT <: Array
         nm = fresh_obj_id!(enc, label)
@@ -1079,10 +1173,10 @@ function _resolve_val(enc::SMTEncoder, val, heap::HeapState)
     elseif val isa Bool
         return sym_bool(val ? "true" : "false")
     elseif val isa Integer
-        bits = _int_bits(typeof(val))
+        bits, is_u = _int_type_info(typeof(val))
         if bits > 0
-            cv = _canonical_signed(val, bits)
-            return sym_int(int_lit(val, bits), bits, cv)
+            cv = Int128(val)
+            return sym_int(int_lit(cv), bits, cv; is_unsigned=is_u)
         end
         return sym_unknown()
     elseif val isa QuoteNode
@@ -1122,7 +1216,8 @@ function _is_known_pure_builtin(@nospecialize(callee))
            callee === Core.Intrinsics.udiv_int || callee === Core.Intrinsics.urem_int ||
            callee === Core.Intrinsics.lshr_int || callee === Core.Intrinsics.ashr_int ||
            callee === Core.Intrinsics.shl_int || callee === Core.Intrinsics.checked_sdiv_int ||
-           callee === Core.Intrinsics.checked_srem_int || callee === Core.Intrinsics.checked_sadd_int ||
+           callee === Core.Intrinsics.checked_srem_int || callee === Core.Intrinsics.checked_udiv_int ||
+           callee === Core.Intrinsics.checked_urem_int || callee === Core.Intrinsics.checked_sadd_int ||
            callee === Core.Intrinsics.checked_ssub_int || callee === Core.Intrinsics.checked_smul_int ||
            callee === Core.Intrinsics.checked_uadd_int || callee === Core.Intrinsics.checked_usub_int ||
            callee === Core.Intrinsics.checked_umul_int ||
@@ -1198,7 +1293,7 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
             if fld === :length
                 return sym_int("(mem_len $(obj.expr))", 64), new_heap, throw_cond
             elseif fld === :ptr
-                return sym_int("(mem_ptr $(obj.expr))", 64), new_heap, throw_cond
+                return sym_int("(mem_ptr $(obj.expr))", 64; is_unsigned=true), new_heap, throw_cond
             end
         elseif obj.kind === :memref
             if fld === :mem && !isempty(obj.ref_mem)
@@ -1228,7 +1323,7 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
         if obj.kind === :arr && fld === :size
             nl = fresh_arr_int!(enc, "len$idx")
             ndm = fresh_arr_arr_int!(enc, "dim$idx")
-            if val.kind === :tuple && val.fields !== nothing && !isempty(val.fields) && all(f -> f.kind === :int && f.bits == 64, val.fields)
+            if val.kind === :tuple && val.fields !== nothing && !isempty(val.fields) && all(f -> f.kind === :int && f.bits == 64 && !f.is_unsigned, val.fields)
                 k = length(val.fields)
                 new_len = k == 1 ? val.fields[1].expr :
                           k == 2 ? "(wrap64 (* $(val.fields[1].expr) $(val.fields[2].expr)))" :
@@ -1271,7 +1366,7 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
         nm = fresh_obj_id!(enc, "mem$idx")
         elT = _array_eltype(res_t)
         m = sym_mem(nm, elT)
-        if n_sv.kind === :int && n_sv.bits == 64
+        if n_sv.kind === :int && n_sv.bits == 64 && !n_sv.is_unsigned
             throw_cond = "(< $(n_sv.expr) 0)"
             post_reach = "(and $reach (not $throw_cond))"
             assume!(enc, post_reach, "(= (mem_len $nm) $(n_sv.expr))")
@@ -1291,7 +1386,7 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
             idx_sv = svs[2]
             mem_e = base.kind === :memref ? base.ref_mem : (base.kind === :mem ? base.expr : "")
             base_off = base.kind === :memref ? base.ref_off : "1"
-            if !isempty(mem_e) && idx_sv.kind === :int && idx_sv.bits == 64
+            if !isempty(mem_e) && idx_sv.kind === :int && idx_sv.bits == 64 && !idx_sv.is_unsigned
                 abs_off = base_off == "1" ? idx_sv.expr :
                           "(+ $base_off (- $(idx_sv.expr) 1))"
                 if length(raw_args) >= 3
@@ -1324,12 +1419,12 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
            ref.kind === :memref && !isempty(ref.ref_mem)
             push!(enc.direct_memref_checks, ((raw_args[3]::SSAValue).id, reach, ref.ref_mem, ref.ref_off))
         end
-        bits = _int_bits(res_t)
+        bits, is_u = _int_type_info(res_t)
         if ref.kind === :memref && !isempty(ref.ref_mem) && bits == 64
-            # Constrain read element to `[-2^63, 2^63-1]` via fresh alias so `u64(rv)` is exact!
-            rv = fresh_int!(enc, "mrget$idx", 64)
+            # Constrain read element to its exact signed/unsigned 64-bit domain via fresh alias
+            rv = fresh_int!(enc, "mrget$idx", 64, is_u)
             assume!(enc, reach, "(= $rv (select (select $(heap.data) $(ref.ref_mem)) $(ref.ref_off)))")
-            return sym_int(rv, 64), new_heap, throw_cond
+            return sym_int(rv, 64; is_unsigned=is_u), new_heap, throw_cond
         end
         return _fresh_for_stmt!(enc, res_t, "mrget$idx"), new_heap, throw_cond
     end
@@ -1344,7 +1439,10 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
         end
         if ref.kind === :memref && !isempty(ref.ref_mem)
             nd = fresh_arr_arr_int!(enc, "data_set$idx")
-            wval = (val.kind === :int && val.bits == 64) ? val.expr : fresh_int!(enc, "wrval$idx", 64)
+            _, el_u = _int_type_info(ref.eltype)
+            wval = (val.kind === :int && val.bits == 64) ?
+                   _cast_signedness(val.expr, 64, val.is_unsigned, el_u) :
+                   fresh_int!(enc, "wrval$idx", 64, el_u)
             z3_send!(enc.z3, "(assert (= $nd (store $(heap.data) $(ref.ref_mem) (store (select $(heap.data) $(ref.ref_mem)) $(ref.ref_off) $wval))))")
             push!(enc.written_mems, (ref.ref_mem, reach, heap.arr_mem))
             new_heap = HeapState(heap.arr_mem, heap.arr_off, heap.arr_len, heap.arr_dim, nd)
@@ -1378,8 +1476,8 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
     if callee === Core.ifelse && length(raw_args) == 3
         c, a, b = svs[1], svs[2], svs[3]
         if c.kind === :bool
-            if a.kind === :int && b.kind === :int && a.bits == b.bits
-                return sym_int("(ite $(c.expr) $(a.expr) $(b.expr))", a.bits), new_heap, throw_cond
+            if a.kind === :int && b.kind === :int && a.bits == b.bits && a.is_unsigned == b.is_unsigned
+                return sym_int("(ite $(c.expr) $(a.expr) $(b.expr))", a.bits; is_unsigned=a.is_unsigned), new_heap, throw_cond
             elseif a.kind === :bool && b.kind === :bool
                 return sym_bool("(ite $(c.expr) $(a.expr) $(b.expr))"), new_heap, throw_cond
             elseif a.kind === :arr && b.kind === :arr
@@ -1395,7 +1493,7 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
     # Core.:(===)
     if callee === Core.:(===) && length(raw_args) == 2
         a, b = svs[1], svs[2]
-        if a.kind === :int && b.kind === :int && a.bits == b.bits
+        if a.kind === :int && b.kind === :int && a.bits == b.bits && a.is_unsigned == b.is_unsigned
             return sym_bool("(= $(a.expr) $(b.expr))"), new_heap, throw_cond
         elseif a.kind === :bool && b.kind === :bool
             return sym_bool("(= $(a.expr) $(b.expr))"), new_heap, throw_cond
@@ -1408,9 +1506,16 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
     # Core.Intrinsics.bitcast
     if callee === Core.Intrinsics.bitcast && length(raw_args) == 2
         x = svs[2]
-        dst_bits = _int_bits(res_t)
+        dst_bits, dst_u = _int_type_info(res_t)
         if x.kind === :int && dst_bits > 0 && x.bits == dst_bits
-            return sym_int(x.expr, dst_bits, x.const_val), new_heap, throw_cond
+            if x.is_unsigned == dst_u
+                return sym_int(x.expr, dst_bits, x.const_val; is_unsigned=dst_u), new_heap, throw_cond
+            else
+                cv = x.const_val === nothing ? nothing :
+                     (dst_u ? (x.const_val < 0 ? x.const_val + (Int128(1) << dst_bits) : x.const_val) :
+                              (x.const_val >= (Int128(1) << (dst_bits - 1)) ? x.const_val - (Int128(1) << dst_bits) : x.const_val))
+                return sym_int(_cast_signedness(x.expr, dst_bits, x.is_unsigned, dst_u), dst_bits, cv; is_unsigned=dst_u), new_heap, throw_cond
+            end
         end
         return _fresh_for_stmt!(enc, res_t, "bc$idx"), new_heap, throw_cond
     end
@@ -1419,22 +1524,38 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
     if callee === Core.Intrinsics.not_int && length(raw_args) == 1
         x = svs[1]
         x.kind === :bool && return sym_bool("(not $(x.expr))"), new_heap, throw_cond
-        x.kind === :int && return sym_int("(- (- 1) $(x.expr))", x.bits), new_heap, throw_cond
+        if x.kind === :int
+            dst_bits, dst_u = _int_type_info(res_t)
+            dst_bits == 0 && (dst_bits = x.bits; dst_u = x.is_unsigned)
+            if x.is_unsigned
+                _, umax = _unsigned_bounds(x.bits)
+                raw = "(- $umax $(x.expr))"
+                return sym_int(_cast_signedness(raw, dst_bits, true, dst_u), dst_bits; is_unsigned=dst_u), new_heap, throw_cond
+            else
+                raw = "(- (- 1) $(x.expr))"
+                return sym_int(_cast_signedness(raw, dst_bits, false, dst_u), dst_bits; is_unsigned=dst_u), new_heap, throw_cond
+            end
+        end
     elseif callee === Core.Intrinsics.neg_int && length(raw_args) == 1
         x = svs[1]
-        x.kind === :int && return sym_int("($(_wrap_fn(x.bits)) (- $(x.expr)))", x.bits), new_heap, throw_cond
+        if x.kind === :int
+            dst_bits, dst_u = _int_type_info(res_t)
+            dst_bits == 0 && (dst_bits = x.bits; dst_u = x.is_unsigned)
+            return sym_int("($(_wrap_for(dst_bits, dst_u)) (- $(x.expr)))", dst_bits; is_unsigned=dst_u), new_heap, throw_cond
+        end
     elseif (callee === Core.Intrinsics.sext_int || callee === Core.Intrinsics.zext_int || callee === Core.Intrinsics.trunc_int) && length(raw_args) == 2
         x = svs[2]
-        dst_bits = _int_bits(res_t)
+        dst_bits, dst_u = _int_type_info(res_t)
         if x.kind === :int && dst_bits > 0
             if callee === Core.Intrinsics.sext_int && dst_bits >= x.bits
-                return sym_int(x.expr, dst_bits, x.const_val), new_heap, throw_cond
+                sx = _as_signed(x)
+                return sym_int(_cast_signedness(sx, dst_bits, false, dst_u), dst_bits; is_unsigned=dst_u), new_heap, throw_cond
             elseif callee === Core.Intrinsics.zext_int && dst_bits > x.bits
-                return sym_int("($(_u_fn(x.bits)) $(x.expr))", dst_bits), new_heap, throw_cond
+                return sym_int(_as_unsigned(x), dst_bits; is_unsigned=dst_u), new_heap, throw_cond
             elseif callee === Core.Intrinsics.trunc_int && dst_bits < x.bits
-                return sym_int("($(_wrap_fn(dst_bits)) $(x.expr))", dst_bits), new_heap, throw_cond
+                return sym_int("($(_wrap_for(dst_bits, dst_u)) $(x.expr))", dst_bits; is_unsigned=dst_u), new_heap, throw_cond
             elseif dst_bits == x.bits
-                return sym_int(x.expr, dst_bits, x.const_val), new_heap, throw_cond
+                return sym_int(_cast_signedness(x.expr, dst_bits, x.is_unsigned, dst_u), dst_bits; is_unsigned=dst_u), new_heap, throw_cond
             end
         end
     elseif length(raw_args) == 2
@@ -1446,83 +1567,100 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
         elseif a.kind === :int && b.kind === :int
             if callee === Core.Intrinsics.lshr_int || callee === Core.Intrinsics.ashr_int || callee === Core.Intrinsics.shl_int
                 bits = a.bits
-                wf = _wrap_fn(bits)
-                uf = _u_fn(bits)
+                res_bits, res_u = _int_type_info(res_t)
+                res_bits == 0 && (res_u = a.is_unsigned)
+                wf = _wrap_for(bits, res_u)
                 if b.const_val !== nothing && 0 <= b.const_val < bits
                     k = Int(b.const_val)
-                    k == 0 && return a, new_heap, throw_cond
+                    k == 0 && return sym_int(_cast_signedness(a.expr, bits, a.is_unsigned, res_u), bits; is_unsigned=res_u), new_heap, throw_cond
                     pow2 = string(Int128(1) << k)
                     if callee === Core.Intrinsics.lshr_int
-                        return sym_int("(div ($uf $(a.expr)) $pow2)", bits), new_heap, throw_cond
+                        return sym_int("(div $(_as_unsigned(a)) $pow2)", bits; is_unsigned=res_u), new_heap, throw_cond
                     elseif callee === Core.Intrinsics.ashr_int
-                        return sym_int("(div $(a.expr) $pow2)", bits), new_heap, throw_cond
+                        return sym_int(_cast_signedness("(div $(_as_signed(a)) $pow2)", bits, false, res_u), bits; is_unsigned=res_u), new_heap, throw_cond
                     else
-                        return sym_int("($wf (* $(a.expr) $pow2))", bits), new_heap, throw_cond
+                        return sym_int("($wf (* $(a.expr) $pow2))", bits; is_unsigned=res_u), new_heap, throw_cond
                     end
                 else
                     # Separate uninterpreted `bvlshr_u_<width>` per bit width (fixes cross-width lshr unsoundness!)
-                    fn = callee === Core.Intrinsics.lshr_int ? _lshr_u_fn(bits) :
-                         callee === Core.Intrinsics.ashr_int ? "bvashr_u" : "bvshl_u"
-                    return sym_int("($wf ($fn $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                    if callee === Core.Intrinsics.lshr_int
+                        return sym_int("($wf ($(_lshr_u_fn(bits)) $(_as_unsigned(a)) $(_as_unsigned(b))))", bits; is_unsigned=res_u), new_heap, throw_cond
+                    elseif callee === Core.Intrinsics.ashr_int
+                        return sym_int("($wf (bvashr_u $(_as_signed(a)) $(_as_unsigned(b))))", bits; is_unsigned=res_u), new_heap, throw_cond
+                    else
+                        return sym_int("($wf (bvshl_u $(_as_unsigned(a)) $(_as_unsigned(b))))", bits; is_unsigned=res_u), new_heap, throw_cond
+                    end
                 end
             end
             if a.bits == b.bits
                 bits = a.bits
-                wf = _wrap_fn(bits)
-                uf = _u_fn(bits)
+                res_bits, res_u = _int_type_info(res_t)
+                res_bits == 0 && (res_u = a.is_unsigned)
+                wf = _wrap_for(bits, res_u)
+                swf = _wrap_fn(bits)
+                uwf = _uwrap_fn(bits)
+                sa, sb = _as_signed(a), _as_signed(b)
+                ua, ub = _as_unsigned(a), _as_unsigned(b)
                 lo_b, hi_b = _signed_bounds(bits)
-                callee === Core.Intrinsics.add_int && return sym_int("($wf (+ $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
-                callee === Core.Intrinsics.sub_int && return sym_int("($wf (- $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
-                callee === Core.Intrinsics.mul_int && return sym_int("($wf (* $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
-                callee === Core.Intrinsics.slt_int && return sym_bool("(< $(a.expr) $(b.expr))"), new_heap, throw_cond
-                callee === Core.Intrinsics.sle_int && return sym_bool("(<= $(a.expr) $(b.expr))"), new_heap, throw_cond
-                callee === Core.Intrinsics.ult_int && return sym_bool("(< ($uf $(a.expr)) ($uf $(b.expr)))"), new_heap, throw_cond
-                callee === Core.Intrinsics.ule_int && return sym_bool("(<= ($uf $(a.expr)) ($uf $(b.expr)))"), new_heap, throw_cond
-                callee === Core.Intrinsics.sdiv_int && return sym_int("($wf (sdiv_t $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
-                callee === Core.Intrinsics.srem_int && return sym_int("(- $(a.expr) (* $(b.expr) (sdiv_t $(a.expr) $(b.expr))))", bits), new_heap, throw_cond
-                callee === Core.Intrinsics.udiv_int && return sym_int("($wf (div ($uf $(a.expr)) ($uf $(b.expr))))", bits), new_heap, throw_cond
-                callee === Core.Intrinsics.urem_int && return sym_int("($wf (mod ($uf $(a.expr)) ($uf $(b.expr))))", bits), new_heap, throw_cond
+                callee === Core.Intrinsics.add_int && return sym_int("($wf (+ $(a.expr) $(b.expr)))", bits; is_unsigned=res_u), new_heap, throw_cond
+                callee === Core.Intrinsics.sub_int && return sym_int("($wf (- $(a.expr) $(b.expr)))", bits; is_unsigned=res_u), new_heap, throw_cond
+                callee === Core.Intrinsics.mul_int && return sym_int("($wf (* $(a.expr) $(b.expr)))", bits; is_unsigned=res_u), new_heap, throw_cond
+                callee === Core.Intrinsics.slt_int && return sym_bool("(< $sa $sb)"), new_heap, throw_cond
+                callee === Core.Intrinsics.sle_int && return sym_bool("(<= $sa $sb)"), new_heap, throw_cond
+                callee === Core.Intrinsics.ult_int && return sym_bool("(< $ua $ub)"), new_heap, throw_cond
+                callee === Core.Intrinsics.ule_int && return sym_bool("(<= $ua $ub)"), new_heap, throw_cond
+                callee === Core.Intrinsics.sdiv_int && return sym_int("($wf (sdiv_t $sa $sb))", bits; is_unsigned=res_u), new_heap, throw_cond
+                callee === Core.Intrinsics.srem_int && return sym_int(_cast_signedness("(- $sa (* $sb (sdiv_t $sa $sb)))", bits, false, res_u), bits; is_unsigned=res_u), new_heap, throw_cond
+                callee === Core.Intrinsics.udiv_int && return sym_int("($wf (div $ua $ub))", bits; is_unsigned=res_u), new_heap, throw_cond
+                callee === Core.Intrinsics.urem_int && return sym_int("($wf (mod $ua $ub))", bits; is_unsigned=res_u), new_heap, throw_cond
                 if callee === Core.Intrinsics.and_int
                     if b.const_val !== nothing && b.const_val > 0 && (b.const_val & (b.const_val + 1)) == 0
-                        return sym_int("(mod ($uf $(a.expr)) $(b.const_val + 1))", bits), new_heap, throw_cond
+                        raw = "(mod $ua $(b.const_val + 1))"
+                        return sym_int(res_u ? raw : "($swf $raw)", bits; is_unsigned=res_u), new_heap, throw_cond
                     end
-                    return sym_int("($wf (bvand_u $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                    return sym_int("($wf (bvand_u $ua $ub))", bits; is_unsigned=res_u), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.or_int
-                    return sym_int("($wf (bvor_u $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                    return sym_int("($wf (bvor_u $ua $ub))", bits; is_unsigned=res_u), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.xor_int
-                    return sym_int("($wf (bvxor_u $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                    return sym_int("($wf (bvxor_u $ua $ub))", bits; is_unsigned=res_u), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.checked_sdiv_int
-                    throw_cond = "(or (= $(b.expr) 0) (and (= $(a.expr) $lo_b) (= $(b.expr) (- 1))))"
-                    return sym_int("(sdiv_t $(a.expr) $(b.expr))", bits), new_heap, throw_cond
+                    throw_cond = "(or (= $sb 0) (and (= $sa $lo_b) (= $sb (- 1))))"
+                    return sym_int("(sdiv_t $sa $sb)", bits; is_unsigned=false), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.checked_srem_int
-                    throw_cond = "(= $(b.expr) 0)"
-                    return sym_int("(- $(a.expr) (* $(b.expr) (sdiv_t $(a.expr) $(b.expr))))", bits), new_heap, throw_cond
+                    throw_cond = "(= $sb 0)"
+                    return sym_int("(- $sa (* $sb (sdiv_t $sa $sb)))", bits; is_unsigned=false), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_udiv_int
+                    throw_cond = "(= $ub 0)"
+                    return sym_int("($wf (div $ua $ub))", bits; is_unsigned=res_u), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_urem_int
+                    throw_cond = "(= $ub 0)"
+                    return sym_int("($wf (mod $ua $ub))", bits; is_unsigned=res_u), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.checked_sadd_int
-                    raw = "(+ $(a.expr) $(b.expr))"
+                    raw = "(+ $sa $sb)"
                     ovf = "(or (< $raw $lo_b) (> $raw $hi_b))"
-                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                    return sym_tuple(SymVal[sym_int("($swf $raw)", bits; is_unsigned=false), sym_bool(ovf)]), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.checked_ssub_int
-                    raw = "(- $(a.expr) $(b.expr))"
+                    raw = "(- $sa $sb)"
                     ovf = "(or (< $raw $lo_b) (> $raw $hi_b))"
-                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                    return sym_tuple(SymVal[sym_int("($swf $raw)", bits; is_unsigned=false), sym_bool(ovf)]), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.checked_smul_int
-                    raw = "(* $(a.expr) $(b.expr))"
+                    raw = "(* $sa $sb)"
                     ovf = "(or (< $raw $lo_b) (> $raw $hi_b))"
-                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                    return sym_tuple(SymVal[sym_int("($swf $raw)", bits; is_unsigned=false), sym_bool(ovf)]), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.checked_uadd_int
-                    maxu = string((Int128(1) << bits) - 1)
-                    raw = "(+ ($uf $(a.expr)) ($uf $(b.expr)))"
+                    _, maxu = _unsigned_bounds(bits)
+                    raw = "(+ $ua $ub)"
                     ovf = "(> $raw $maxu)"
-                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                    return sym_tuple(SymVal[sym_int("($uwf $raw)", bits; is_unsigned=true), sym_bool(ovf)]), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.checked_usub_int
-                    raw = "(- ($uf $(a.expr)) ($uf $(b.expr)))"
+                    raw = "(- $ua $ub)"
                     ovf = "(< $raw 0)"
-                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                    return sym_tuple(SymVal[sym_int("($uwf $raw)", bits; is_unsigned=true), sym_bool(ovf)]), new_heap, throw_cond
                 elseif callee === Core.Intrinsics.checked_umul_int
-                    maxu = string((Int128(1) << bits) - 1)
-                    raw = "(* ($uf $(a.expr)) ($uf $(b.expr)))"
+                    _, maxu = _unsigned_bounds(bits)
+                    raw = "(* $ua $ub)"
                     ovf = "(> $raw $maxu)"
-                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                    return sym_tuple(SymVal[sym_int("($uwf $raw)", bits; is_unsigned=true), sym_bool(ovf)]), new_heap, throw_cond
                 end
             end
         end
@@ -1545,9 +1683,9 @@ function _fresh_for_stmt!(enc::SMTEncoder, @nospecialize(T), base::String)
     if WT === Bool
         return sym_bool(fresh_bool!(enc, base))
     end
-    bits = _int_bits(WT)
+    bits, is_u = _int_type_info(WT)
     if bits > 0
-        return sym_int(fresh_int!(enc, base, bits), bits)
+        return sym_int(fresh_int!(enc, base, bits, is_u), bits; is_unsigned=is_u)
     end
     if WT isa DataType && WT <: Array
         nm = fresh_obj_id!(enc, base)
@@ -1645,7 +1783,7 @@ function _encode_old_call_value(enc::SMTEncoder, old_fn, old_argtypes::Tuple,
     any_ret = String[]
     for (_, rcond, rval, _) in sub.returns
         push!(any_ret, rcond)
-        if r_sv.kind === rval.kind && r_sv.bits == rval.bits &&
+        if r_sv.kind === rval.kind && r_sv.bits == rval.bits && r_sv.is_unsigned == rval.is_unsigned &&
            (r_sv.kind === :int || r_sv.kind === :bool || r_sv.kind === :arr || r_sv.kind === :mem)
             z3_send!(enc.z3, "(assert (=> $rcond (= $(r_sv.expr) $(rval.expr))))")
         end
@@ -1745,7 +1883,7 @@ function _merge_phis!(enc::SMTEncoder, bb_idx::Int, active_preds::Vector{Int}, h
             pos = findfirst(==(p), st.edges)
             if pos !== nothing && isassigned(st.values, pos)
                 val_sv = _resolve_val(enc, st.values[pos], enc.bb_exit_heap[p])
-                if sv.kind === val_sv.kind && sv.bits == val_sv.bits &&
+                if sv.kind === val_sv.kind && sv.bits == val_sv.bits && sv.is_unsigned == val_sv.is_unsigned &&
                    (sv.kind === :int || sv.kind === :bool || sv.kind === :arr || sv.kind === :mem)
                     z3_send!(enc.z3, "(assert (=> $ec (= $(sv.expr) $(val_sv.expr))))")
                 end
@@ -1813,7 +1951,7 @@ function _encode_block_stmts!(enc::SMTEncoder, bb_idx::Int, reach::String, heap:
                 off_e = (ref_sv.kind === :memref && !isempty(ref_sv.ref_off)) ? ref_sv.ref_off : fresh_int!(enc, "newoff$idx", 64)
                 z3_send!(enc.z3, "(assert (= $nam (store $(cur_heap.arr_mem) $nm $mem_e)))")
                 z3_send!(enc.z3, "(assert (= $nao (store $(cur_heap.arr_off) $nm $off_e)))")
-                if sz_sv.kind === :tuple && sz_sv.fields !== nothing && !isempty(sz_sv.fields) && all(f -> f.kind === :int && f.bits == 64, sz_sv.fields)
+                if sz_sv.kind === :tuple && sz_sv.fields !== nothing && !isempty(sz_sv.fields) && all(f -> f.kind === :int && f.bits == 64 && !f.is_unsigned, sz_sv.fields)
                     k = length(sz_sv.fields)
                     new_len = k == 1 ? sz_sv.fields[1].expr :
                               k == 2 ? "(wrap64 (* $(sz_sv.fields[1].expr) $(sz_sv.fields[2].expr)))" :
@@ -2459,13 +2597,13 @@ function _phi_edge_mapping(enc::SMTEncoder, phi_ids::Vector{Int}, pred_bb::Int,
         pos = findfirst(==(pred_bb), st.edges)
         if pos !== nothing && isassigned(st.values, pos)
             vsv = _resolve_val(enc, st.values[pos], edge_heap)
-            if vsv.kind === psv.kind && vsv.bits == psv.bits
+            if vsv.kind === psv.kind && vsv.bits == psv.bits && vsv.is_unsigned == psv.is_unsigned
                 mapping[psv.expr] = vsv.expr
                 continue
             end
         end
         if psv.kind === :int
-            mapping[psv.expr] = fresh_int!(enc, "undef_phi$pid", psv.bits)
+            mapping[psv.expr] = fresh_int!(enc, "undef_phi$pid", psv.bits, psv.is_unsigned)
         elseif psv.kind === :bool
             mapping[psv.expr] = fresh_bool!(enc, "undef_phi$pid")
         else
@@ -2730,6 +2868,12 @@ function _suggest_noalias(enc::SMTEncoder, query::String, model::Dict{String, An
         push!(get!(mem_groups, model[mkey], Tuple{String, String}[]),
               (lbl, "(select $(enc.entry_heap.arr_mem) $(a.expr))"))
     end
+    for (m, lbl) in enc.memories
+        isempty(lbl) && continue
+        mkey = "mem($lbl)"
+        haskey(model, mkey) || continue
+        push!(get!(mem_groups, model[mkey], Tuple{String, String}[]), (lbl, m.expr))
+    end
     for (_, grp) in mem_groups
         length(grp) < 2 && continue
         for i in 1:length(grp), j in (i + 1):length(grp)
@@ -2859,15 +3003,29 @@ function _check_modifies_obligations!(enc::SMTEncoder, cmeta)
     cmeta.modifies === nothing && return nothing
     allowed_arrs = String[]
     allowed_mems = String[]
+    allowed_mem_targets = Tuple{String, String}[]
     for midx in cmeta.modifies
         ai = cmeta.has_self_param ? midx - 1 : midx
         if 1 <= ai <= length(enc.arg_vals)
             sv = enc.arg_vals[ai]
             if sv.kind === :arr
                 push!(allowed_arrs, sv.expr)
-                push!(allowed_mems, "(select $(enc.entry_heap.arr_mem) $(sv.expr))")
+                am_expr = "(select $(enc.entry_heap.arr_mem) $(sv.expr))"
+                push!(allowed_mems, am_expr)
+                for (a, lbl) in enc.arrays
+                    if a.expr == sv.expr && !isempty(lbl)
+                        push!(allowed_mem_targets, (lbl, am_expr))
+                        break
+                    end
+                end
             elseif sv.kind === :mem
                 push!(allowed_mems, sv.expr)
+                for (m, lbl) in enc.memories
+                    if m.expr == sv.expr && !isempty(lbl)
+                        push!(allowed_mem_targets, (lbl, sv.expr))
+                        break
+                    end
+                end
             end
         end
     end
@@ -2927,23 +3085,42 @@ function _check_modifies_obligations!(enc::SMTEncoder, cmeta)
             return nothing
         end
         for (ua, ulbl) in unlisted_arrs
-            st2, model2 = z3_check_sat!(enc.z3, "(and $wcond (= $wmem (select $(enc.entry_heap.arr_mem) $(ua.expr))))"; model_exprs=enc.model_vars)
+            umem = "(select $(enc.entry_heap.arr_mem) $(ua.expr))"
+            q = "(and $wcond (= $wmem $umem))"
+            st2, model2 = z3_check_sat!(enc.z3, q; model_exprs=enc.model_vars)
             if st2 !== :unsat
                 ce = _format_counterexample(enc, model2)
+                sugg = st2 === :sat ? _suggest_noalias(enc, q, model2) : ""
+                if isempty(sugg) && st2 === :sat && !isempty(allowed_mem_targets)
+                    disj = _and_expr(["(not (= $am $umem))" for (_, am) in allowed_mem_targets])
+                    st3, _ = z3_check_sat!(enc.z3, "(and $q $disj)")
+                    if st3 === :unsat
+                        sugg = "@requires " * join(["!Base.mightalias($ulbl, $albl)" for (albl, _) in allowed_mem_targets], " && ")
+                    end
+                end
                 push!(enc.obligations, VerificationObligation(
                     :modifies, :failed, 0, cmeta.file, cmeta.line,
-                    "`@modifies` frame condition (unlisted `$ulbl` may alias modified Memory)", "",
+                    "`@modifies` frame condition (unlisted `$ulbl` may alias modified Memory)", sugg,
                     isempty(ce) ? String[] : String[ce]))
                 return nothing
             end
         end
         for (um, ulbl) in unlisted_mems
-            st2, model2 = z3_check_sat!(enc.z3, "(and $wcond (= $wmem $(um.expr)))"; model_exprs=enc.model_vars)
+            q = "(and $wcond (= $wmem $(um.expr)))"
+            st2, model2 = z3_check_sat!(enc.z3, q; model_exprs=enc.model_vars)
             if st2 !== :unsat
                 ce = _format_counterexample(enc, model2)
+                sugg = st2 === :sat ? _suggest_noalias(enc, q, model2) : ""
+                if isempty(sugg) && st2 === :sat && !isempty(allowed_mem_targets)
+                    disj = _and_expr(["(not (= $am $(um.expr)))" for (_, am) in allowed_mem_targets])
+                    st3, _ = z3_check_sat!(enc.z3, "(and $q $disj)")
+                    if st3 === :unsat
+                        sugg = "@requires " * join(["!Base.mightalias($ulbl, $albl)" for (albl, _) in allowed_mem_targets], " && ")
+                    end
+                end
                 push!(enc.obligations, VerificationObligation(
                     :modifies, :failed, 0, cmeta.file, cmeta.line,
-                    "`@modifies` frame condition (unlisted `$ulbl` may alias modified Memory)", "",
+                    "`@modifies` frame condition (unlisted `$ulbl` may alias modified Memory)", sugg,
                     isempty(ce) ? String[] : String[ce]))
                 return nothing
             end
@@ -3000,7 +3177,7 @@ function _verify_mi(ctx::VerifyContext, mi::Core.MethodInstance, @nospecialize(f
     prev_cycle = ctx.hit_cycle[]
     ctx.hit_cycle[] = false
     try
-        pair = try _get_ircode_for_mi(mi; world=ctx.world) catch; nothing end
+        pair = try _get_ircode_for_mi(mi; world=ctx.world, interp=ctx.interp) catch; nothing end
         if pair === nothing || !(pair[1] isa IRCode)
             return VerificationReport(fname, m, argtypes,
                 VerificationObligation[VerificationObligation(
@@ -3181,7 +3358,7 @@ function _verify_top(ctx::VerifyContext, @nospecialize(f), @nospecialize(argtype
     tt = Tuple{Core.Typeof(f), argtypes...}
     matches = Base._methods_by_ftype(tt, -1, ctx.world)
     irs = try
-        _get_ircode(f, argtypes; world=ctx.world)
+        _get_ircode(f, argtypes; world=ctx.world, interp=ctx.interp)
     catch e
         m = try which(f, argtypes) catch; nothing end
         return VerificationReport(fname, m, argtypes,

@@ -2805,6 +2805,80 @@ end
         # Callable struct `verify(_ScaledAdder(10), (Int,))` must not crash
         @test verify(_ScaledAdder(10), (Int,)).func_name === :_ScaledAdder
 
+        # Unsigned integer type-domain bounds & non-negative counterexamples
+        u32_nonneg(x::UInt32) = x >= 0
+        @contract u32_nonneg(x::UInt32) @ensures(r -> r)
+        @test_verified u32_nonneg(UInt32)
+
+        u32_has_flag(curr::UInt32, flag::UInt32) = (curr & flag) != UInt32(0)
+        @contract u32_has_flag(curr::UInt32, flag::UInt32) begin
+            @requires flag != UInt32(0)
+            @ensures r -> r
+        end
+        rep_u32_ce = verify(u32_has_flag, (UInt32, UInt32))
+        @test any(o -> o.kind === :ensures && o.status === :failed &&
+                       any(p -> occursin("counterexample:", p) && !occursin("= -", p), o.provenance),
+                  rep_u32_ce.obligations)
+
+        u8_inc_ok(x::UInt8) = x + UInt8(1)
+        @contract u8_inc_ok(x::UInt8) begin
+            @requires x < typemax(UInt8)
+            @ensures r -> r > x && r <= typemax(UInt8)
+        end
+        @test_verified u8_inc_ok(UInt8)
+
+        # Actionable `:modifies` suggestion when Vector parameters lack `!Base.mightalias`
+        z_copy_ne_bad!(dst::Vector{Int}, src::Vector{Int}) = (dst[1] = src[1]; dst)
+        @contract z_copy_ne_bad!(dst::Vector{Int}, src::Vector{Int}) begin
+            @requires !isempty(dst) && !isempty(src) && dst !== src
+            @modifies dst
+        end
+        rep_mod_sugg = verify(z_copy_ne_bad!, (Vector{Int}, Vector{Int}))
+        @test any(o -> o.kind === :modifies && o.status === :failed &&
+                       occursin("!Base.mightalias", o.suggestion),
+                  rep_mod_sugg.obligations)
+
+        # Modular non-inlining of `@contract` / `@axiom` callees without `@noinline`
+        function m_push_byte!(buf::Vector{UInt8}, b::UInt8)
+            push!(buf, b)
+            return length(buf)
+        end
+        @contract m_push_byte!(buf::Vector{UInt8}, b::UInt8) begin
+            @modifies buf
+            @ensures length(buf) == @old(length(buf)) + 1
+            @ensures r -> r == length(buf)
+        end
+        function m_pop_byte!(buf::Vector{UInt8})
+            return pop!(buf)
+        end
+        @axiom m_pop_byte!(buf::Vector{UInt8}) begin
+            @requires !isempty(buf)
+            @modifies buf
+            @ensures length(buf) == @old(length(buf)) - 1
+        end
+        function m_transfer_triplet!(src::Vector{UInt8}, dst::Vector{UInt8}, b1::UInt8, b2::UInt8, b3::UInt8)
+            m_push_byte!(src, b1)
+            m_push_byte!(src, b2)
+            m_push_byte!(src, b3)
+            m_push_byte!(dst, m_pop_byte!(src))
+            m_push_byte!(dst, m_pop_byte!(src))
+            m_push_byte!(dst, m_pop_byte!(src))
+            return nothing
+        end
+        @contract m_transfer_triplet!(src::Vector{UInt8}, dst::Vector{UInt8}, b1::UInt8, b2::UInt8, b3::UInt8) begin
+            @requires src !== dst
+            @ensures length(src) == @old(length(src))
+            @ensures length(dst) == @old(length(dst)) + 3
+        end
+        @test_verified m_transfer_triplet!(Vector{UInt8}, Vector{UInt8}, UInt8, UInt8, UInt8)
+
+        # Contracted callee `@requires` is still enforced on constant-arg call sites (no concrete-eval bypass)
+        m_pos_inc(x::Int) = x + 1
+        @contract m_pos_inc(x::Int) @requires(x > 0)
+        m_bad_const_call() = m_pos_inc(-5)
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_bad_const_call, ()).obligations)
+
         # Concurrent multi-threaded verification safety (zero TLS / global mutable caches)
         tasks = [Threads.@spawn verify(m_hist!, (Vector{Int}, Vector{Int}, Int, Int)) for _ in 1:4]
         for t in tasks

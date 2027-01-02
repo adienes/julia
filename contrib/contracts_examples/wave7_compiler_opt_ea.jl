@@ -113,6 +113,7 @@ end
     @requires !is_arg || raw_id <= nargs
     @ensures idx -> idx >= 1
     @ensures idx -> (is_arg ? idx <= nargs : idx > nargs)
+    @ensures idx -> (is_arg ? idx == raw_id : idx == raw_id + nargs)
 end
 
 function ea_iridx_decode_id(xidx::Int, nargs::Int)
