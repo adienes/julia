@@ -8454,6 +8454,75 @@ let apply_type_tfunc = Compiler.apply_type_tfunc
     @test apply_type_tfunc(𝕃, Any[Const(Vector), Union{Type{Int},Type{Nothing}}]) == Union{Core.TypeEgal{Vector{Int}},Core.TypeEgal{Vector{Nothing}}}
 end
 
+# issue #53917: `Union` head `apply_type_tfunc` precision for `PartialTypeVar` components,
+# so that kwarg types like `Union{Nothing,<:Integer}` are not rebuilt on every call
+issue53917(v; y::Union{Nothing,<:Integer}=nothing) = isnothing(y) ? v[1] : v[y]
+issue53917_single(; y::Union{<:Integer}=1) = y
+issue53917_bottom(; y::Union{Union{},<:Integer}=1) = y
+issue53917_nested(; y::Union{Nothing,<:Ref{<:Integer}}=nothing) = y
+const _unionall_typeegal_tv = TypeVar(:T, Union{}, Any)
+const _unionall_typeegal_body = Core.TypeEgal{Vector{_unionall_typeegal_tv}}
+@noinline _unionall_typeegal_throws() = UnionAll(_unionall_typeegal_tv, Core.apply_type(Union, Int, _unionall_typeegal_body))
+@noinline _unionall_typeeq_throws(r::Ref{Any}) = (x = r[]::Type{Type}; UnionAll(_unionall_typeegal_tv, x); 1)
+@testset "Union apply_type_tfunc (issue #53917)" begin
+    apply_type_tfunc = Compiler.apply_type_tfunc
+    apply_type_nothrow = Compiler.apply_type_nothrow
+    𝕃 = Compiler.fallback_lattice
+    Const = Core.Const
+    tv = TypeVar(:T, Union{}, Integer)
+    ptv = Compiler.PartialTypeVar(tv, true, true)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Const(Nothing), ptv]) == Type{Union{Nothing,tv}}
+    @test apply_type_tfunc(𝕃, Any[Const(Union), ptv]) === ptv
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Const(Union{}), ptv]) === ptv
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Const(tv)]) === Const(tv)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Const(Nothing), Any]) == Union{Type,TypeVar}
+    @test !apply_type_nothrow(𝕃, Any[Const(Union), Const(Nothing), Any], Union{Type,TypeVar})
+    @test apply_type_nothrow(𝕃, Any[Const(Union), Type, Type], Type)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Const(Nothing), Const(tv)]) === Const(Union{Nothing,tv})
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Const(Union{}), Const(tv)]) === Const(tv)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Type{Union{}}, Const(tv)]) === Const(tv)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Type, Const(tv)]) == Union{Type,TypeVar}
+    B = TypeVar(:B, Union{}, Integer)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Type{B}, ptv]) == Union{Type,TypeVar}
+    ptv_av = Compiler.PartialTypeVar(TypeVar(:T, AbstractVector, Any), true, true)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Type{Vector{B}}, ptv_av]) == Union{Type,TypeVar}
+    ptv_uncertain_lb = Compiler.PartialTypeVar(TypeVar(:T, Tuple{Int}, Any), false, true)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Const(Tuple{Int}), ptv_uncertain_lb]) == Union{Type,TypeVar}
+    ptv_uncertain_ub_open = Compiler.PartialTypeVar(TypeVar(:T, Union{}, B), true, false)
+    ptv_real = Compiler.PartialTypeVar(TypeVar(:S, Real, Any), true, true)
+    @test apply_type_tfunc(𝕃, Any[Const(Union), ptv_uncertain_ub_open, ptv_real]) == Union{Type,TypeVar}
+    @test apply_type_tfunc(𝕃, Any[Const(Union), Const(Nothing), Vararg{Any}]) == Union{Type,TypeVar}
+    @test !apply_type_nothrow(𝕃, Any[Const(Union), Const(Nothing), Vararg{Any}], Union{Type,TypeVar})
+
+    for args in (
+        (NamedTuple{(:y,),Tuple{Int}}, typeof(issue53917), Vector{Int}),
+        (NamedTuple{(:y,),Tuple{Int}}, typeof(issue53917_single)),
+        (NamedTuple{(:y,),Tuple{Int}}, typeof(issue53917_bottom)),
+        (NamedTuple{(:y,),Tuple{Ref{Int}}}, typeof(issue53917_nested)),
+    )
+        src = code_typed1(Core.kwcall, args)
+        @test count(iscall((src, Core._typevar)), src.code) == 0
+        @test count(stmt -> Meta.isexpr(stmt, :foreigncall), src.code) == 0
+    end
+
+    @noinline union_collapse_bottom() = Core.apply_type(Union, Union{}, Core._typevar(:T, Union{}, Integer)) isa Type
+    @test !union_collapse_bottom()
+    @noinline function union_collapse_uncertain_lb(r::Ref{Any})
+        x = r[]::Type{Tuple{Int}}
+        return Core.apply_type(Union, Tuple{Int}, Core._typevar(:T, x, Any)) isa Type
+    end
+    S0 = TypeVar(:S, Union{}, Int)
+    @test !union_collapse_uncertain_lb(Ref{Any}(UnionAll(S0, Tuple{S0})))
+
+    @test Base.infer_return_type(_unionall_typeegal_throws, ()) === Union{}
+    @test_throws ErrorException _unionall_typeegal_throws()
+    @test_throws ErrorException _unionall_typeeq_throws(Ref{Any}(Union{Type, _unionall_typeegal_body}))
+    @noinline unionall_unknown_type(t::TypeVar, x::Type) = (UnionAll(t, x); 1)
+    @test !Compiler.is_nothrow(Base.infer_effects(unionall_unknown_type, (TypeVar, Type)))
+    @test_throws ErrorException unionall_unknown_type(_unionall_typeegal_tv, _unionall_typeegal_body)
+    @test Base.infer_return_type(Compiler.tmerge_types_slow, (Type, Type)) === Type
+end
+
 @test Base.infer_return_type((Bool,Int,)) do b, y
     x = b ? 1 : missing
     inner = y -> x + y
