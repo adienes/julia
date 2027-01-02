@@ -15866,10 +15866,10 @@
       "suspected_root_cause": "In `src/builtins.c:1426-1427`, `get_fieldtype`'s `Union` branch replaces any `TypeEq` (`Type{T}`) arm with `jl_bottom_type` (`u[0] = jl_is_typeeq(a) ? jl_bottom_type : get_fieldtype(a, f, 0)`), silently discarding all fields of the `DataType`/`UnionAll`/`Union` instances inhabiting `Type{T}` instead of accounting for their field types or throwing.",
       "contract_violated": "`fieldtype` soundness law: `x isa T && isdefined(x, f) => getfield(x, f) isa fieldtype(T, f)`.",
       "dev_status": {
-        "status": "fixed_on_branch",
+        "status": "draft_pr_open",
         "branch": "fix/runtime-subtyping-codegen",
         "commit": "10dbc37ecc",
-        "pr": null,
+        "pr": "JuliaLang/julia#66405",
         "notes": "Original claim (abstract Type{Int} arm returning Union{}) is working-as-designed per JuliaLang/julia#63724; fixed the real related bug on the same line where UnionAll-wrapped TypeEq arms (e.g. Union{Type, NamedTuple{(:name,), Tuple{Int}}}) threw TypeError instead of matching Union{Core.AnyType, ...}. Claude-reviewed, Clang SA clean, tested."
       },
       "upstream_tracking": {
@@ -15941,10 +15941,10 @@
       "suspected_root_cause": "In `src/subtype.c:2722-2731`, `typeeq_kind_mask1` analyzes `Type === (Type{T} where T)` by descending into its `TypeEq` body with `TypeVar` `T`, returning `TYPEEQ_KIND_TYPEEQ | TYPEEQ_KIND_DATATYPE` (yielding mask `TYPEEQ | DATATYPE | UNIONALL`), whereas `Core.AnyType` (`jl_anytype_type`) at line 2735 returns only `TYPEEQ_KIND_DATATYPE` (yielding mask `DATATYPE | UNIONALL`). Because `Type == Core.AnyType`, the two spellings denote the exact same `==`-class and cannot differ in kind cover.",
       "contract_violated": "Subtyping preorder transitivity law: `(A <: B && B <: C) => A <: C`.",
       "dev_status": {
-        "status": "fixed_on_branch",
+        "status": "draft_pr_open",
         "branch": "fix/runtime-subtyping-codegen",
         "commit": "f5bdc4d687",
-        "pr": null,
+        "pr": "JuliaLang/julia#66405",
         "notes": "Claude-reviewed, Clang SA clean (analyze-subtype), subtype.jl 318,150/318,150. Ready for draft PR pending user approval."
       },
       "upstream_tracking": {
@@ -16088,10 +16088,10 @@
       "suspected_root_cause": "In `Compiler/src/ssair/passes.jl:460-467`, when `lift_leaves` handles `is_getfield_captures(def, compact, \ud835\udd43\u2092)` for an uncompacted backedge leaf (`is_old(compact, leaf) == true`), `ocleaf = def.args[2]` is a raw `SSAValue` indexing the old IR (`compact.ir`), NOT the compacted IR (`compact.result`). Calling `simple_walk(compact, ocleaf)` without wrapping `ocleaf = OldSSAValue(ocleaf.id)` indexes `compact.result` at the old SSA id \u2014 either throwing `InvalidIRError` when out of bounds of `compact.result`, or aliasing an unrelated earlier `:new_opaque_closure` when `canonicalize_typeassert!` shifted compacted SSA indices. Line 466 also passes `leaf` instead of the resolved `ocleaf` (from `walk_to_def`) to `lift_arg!`.",
       "contract_violated": "Optimization equivalence & crash-freedom law: `sroa_pass!` must preserve SSA namespace separation (`OldSSAValue` vs `SSAValue`), never crash on valid Julia code, and preserve runtime semantics.",
       "dev_status": {
-        "status": "fixed_on_branch",
+        "status": "draft_pr_open",
         "branch": "fix/compiler-opt-escapeanalysis",
         "commit": "9eedd468ec",
-        "pr": null,
+        "pr": "JuliaLang/julia#66406",
         "notes": "Claude-reviewed, tested (irpasses 451/451). Ready for draft PR pending user approval."
       },
       "upstream_tracking": {
@@ -16162,10 +16162,10 @@
       "suspected_root_cause": "`new_expr_effect_flags` (`Compiler/src/optimize.jl:438-466`) in the `!isexact` branch accepts `is_new_type_datatype(atyp, Targ, src)` (which returns `true` for `Core.apply_type(BoxInt, x)`) and `isa(typ, DataType) && !isabstracttype(typ)`, without verifying that the runtime type argument has no free `TypeVar`s (i.e. is concrete). Because `Core.apply_type(BoxInt, TypeVar(:X))` succeeds and yields a `DataType` with a free `TypeVar` (`BoxInt{X}`), `%new` throws `TypeError` at runtime even when no field type references `T`.",
       "contract_violated": "Effect & ADCE soundness law: a statement that can throw `TypeError` at runtime must never be marked `IR_FLAG_NOTHROW` / `IR_FLAGS_REMOVABLE` or deleted by ADCE.",
       "dev_status": {
-        "status": "fixed_on_branch",
+        "status": "draft_pr_open",
         "branch": "fix/compiler-opt-escapeanalysis",
         "commit": "4b416d7e4a",
-        "pr": null,
+        "pr": "JuliaLang/julia#66406",
         "notes": "Claude-reviewed, reuses is_closed_type_value, tested (effects 903/903). Ready for draft PR pending user approval."
       },
       "upstream_tracking": {
@@ -16199,10 +16199,10 @@
       "suspected_root_cause": "`GetNativeEscapeCache` (`Compiler/src/optimize.jl:784`) returns `true` whenever `is_effect_free(effects) && is_inaccessiblememonly(effects)` without requiring `is_nothrow(effects)` (or alternatively `escape_invoke!` at `Compiler/src/ssair/EscapeAnalysis.jl:933-948` fails to add `ThrownEscape(pc)` when `!is_nothrow(ir, pc)` in the `cache === true` fast path).",
       "contract_violated": "EscapeAnalysis soundness law: any local allocation that escapes via an exception to a `catch` handler / global reference must never have `has_no_escape == true`.",
       "dev_status": {
-        "status": "fixed_on_branch",
+        "status": "draft_pr_open",
         "branch": "fix/compiler-opt-escapeanalysis",
         "commit": "0c678026dd",
-        "pr": null,
+        "pr": "JuliaLang/julia#66406",
         "notes": "Claude-reviewed; also fixes missing AliasInfo=true on ret (live finalizer miscompile) and mutable GlobalRef args in escape_invoke! cache===true fast path. Tested (EscapeAnalysis 1577/1577). Ready for draft PR pending user approval."
       },
       "upstream_tracking": {
@@ -16235,10 +16235,10 @@
       "suspected_root_cause": "`Compiler/src/ssair/EscapeAnalysis.jl:653-655` unconditionally skips `EnterNode` (`elseif isa(stmt, EnterNode); continue`), completely omitting `if isdefined(stmt, :scope); add_escape_change!(astate, stmt.scope, \u22a4); add_liveness_change!(astate, stmt.scope, pc); end`.",
       "contract_violated": "EscapeAnalysis soundness law: any allocated object installed on the task's dynamic scope stack and retrievable via `Core.current_scope()` must not be reported `has_no_escape == true` with empty `Liveness`.",
       "dev_status": {
-        "status": "fixed_on_branch",
+        "status": "draft_pr_open",
         "branch": "fix/compiler-opt-escapeanalysis",
         "commit": "9b15d9f091",
-        "pr": null,
+        "pr": "JuliaLang/julia#66406",
         "notes": "Claude-reviewed, tested (EscapeAnalysis 1577/1577). Ready for draft PR pending user approval."
       },
       "upstream_tracking": {
@@ -17344,10 +17344,10 @@
       "suspected_root_cause": "`Base._defaultctors` (`base/essentials.jl:1471-1488`) constructs `Expr(:lambda, argnames, ...)` using raw struct field names (`:ccall`/`:cglobal`), calls `ccall(:jl_lower, ...)` without checking whether lowering returned `Expr(:error, msg)`, blindly extracts `[1]` (obtaining the `String` error message instead of a `Core.CodeInfo`), and passes that `String` directly as the `ci` argument to `ccall(:jl_method_def, ...)`, causing `jl_new_code_info_from_ir` to dereference a `String` as a `jl_code_info_t*`.",
       "contract_violated": "Memory safety invariant: defining a `struct` with any parser-accepted field name must never pass a non-`CodeInfo` object to `jl_method_def` or segfault.",
       "dev_status": {
-        "status": "fixed_on_branch",
+        "status": "draft_pr_open",
         "branch": "fix/runtime-subtyping-codegen",
         "commit": "98c1ab9116",
-        "pr": null,
+        "pr": "JuliaLang/julia#66405",
         "notes": "Claude-reviewed; gensyms constructor arguments (preserving slotnames for reflection) and validates IR in _defaultctors + jl_method_def, fixing both flisp SIGSEGV on ccall/cglobal and #ctor-self#/#self#/#unused# under both lowerers. Clang SA clean (analyze-method), full sysimage build clean, core.jl passed under both lowerers. Ready for draft PR pending user approval."
       },
       "upstream_tracking": {
