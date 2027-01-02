@@ -132,4 +132,51 @@ precompile_test_harness() do load_path
     end
 end
 
+# Precompiled `:invoke` of native-owned ABIOverride CodeInstances: two overrides with
+# the same `(abi, mi)` must not be conflated by AOT linking, and an override carrying
+# `inferred` source is compiled into the package image.
+precompile_test_harness() do load_path
+    write(joinpath(load_path, "NativeABIOverride.jl"), """
+    module NativeABIOverride
+        @noinline f(x::Int, y::Int) = x + y
+        @noinline g(x::Int, y::Int) = x + y
+        @noinline s100(x::Int) = x + 100
+        @noinline s200(x::Int) = x + 200
+        const SRC100 = only(code_typed(s100, (Int,)))[1]
+        const SRC200 = only(code_typed(s200, (Int,)))[1]
+        const W = max(SRC100.min_world, SRC200.min_world)
+        const MIF = Base.method_instance(f, (Int, Int))
+        const MIG = Base.method_instance(g, (Int, Int))
+        const F100 = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(f), Int}, MIF),
+            nothing, Int, Any, nothing, nothing, Int32(0), W, typemax(UInt), UInt32(0),
+            nothing, SRC100.debuginfo, SRC100.edges)
+        const F200 = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(f), Int}, MIF),
+            nothing, Int, Any, nothing, nothing, Int32(0), W, typemax(UInt), UInt32(0),
+            nothing, SRC200.debuginfo, SRC200.edges)
+        ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), MIF, F100)
+        @noinline call200(x::Int) = invoke(f, F200, x)
+
+        const G = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(g), Int}, MIG),
+            nothing, Int, Any, nothing, SRC100, Int32(0), W, typemax(UInt), UInt32(0),
+            nothing, SRC100.debuginfo, SRC100.edges)
+        @noinline callsrc(x::Int) = invoke(g, G, x)
+
+        precompile(call200, (Int,))
+        precompile(callsrc, (Int,))
+    end
+    """)
+    Base.compilecache(Base.PkgId("NativeABIOverride"))
+
+    @eval let
+        using NativeABIOverride: f, F100, F200, SRC100, SRC200, call200, callsrc
+        @test callsrc(5) == 105
+        @test_throws "Failed to invoke or compile ABI-overridden codeinst" call200(5)
+        ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[F100], Any[SRC100])
+        @test_throws "Failed to invoke or compile ABI-overridden codeinst" call200(5)
+        ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[F200], Any[SRC200])
+        @test call200(5) == 205
+        @test invoke(f, F100, 5) == 105
+    end
+end
+
 finish_precompile_test!()

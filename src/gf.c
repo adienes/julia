@@ -444,7 +444,7 @@ static jl_code_instance_t *jl_method_inferred_with_abi(jl_method_instance_t *mi 
 {
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
-        if (codeinst->owner != jl_nothing)
+        if (codeinst->owner != jl_nothing || codeinst->def != (jl_value_t*)mi)
             continue;
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
             if (emit_codeinst_and_edges(codeinst) && jl_atomic_load_relaxed(&codeinst->invoke) != NULL)
@@ -653,6 +653,7 @@ static jl_code_instance_t *lookup_method_uninferred(
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= min_world &&
             jl_atomic_load_relaxed(&codeinst->max_world) >= max_world &&
+            codeinst->def == (jl_value_t*)mi &&
             jl_egal(codeinst->owner, owner) &&
             jl_egal(codeinst->rettype, rettype)) {
             if (di == NULL)
@@ -727,6 +728,9 @@ JL_DLLEXPORT int jl_is_ci_equiv(jl_code_instance_t *ci JL_PROPAGATES_ROOT, jl_co
 {
     jl_value_t *def = ci->def;
     jl_value_t *owner = ci->owner;
+    // A native-owned ABIOverride has no owner identity distinguishing its body.
+    if (owner == jl_nothing && jl_is_abioverride(def))
+        return 0;
     jl_value_t *rettype = ci->rettype;
     if ((!jl_atomic_load_relaxed(&codeinst->inferred)) == (!jl_atomic_load_relaxed(&ci->inferred)) &&
         jl_egal(codeinst->def, def) &&
@@ -4147,7 +4151,8 @@ STATIC_INLINE jl_value_t *_jl_rettype_inferred(jl_value_t *owner, jl_method_inst
     while (codeinst) {
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= min_world &&
             max_world <= jl_atomic_load_relaxed(&codeinst->max_world) &&
-            jl_egal(codeinst->owner, owner)) {
+            jl_egal(codeinst->owner, owner) &&
+            (owner != jl_nothing || codeinst->def == (jl_value_t*)mi)) {
 
             jl_value_t *code = jl_atomic_load_relaxed(&codeinst->inferred);
             if (code)
@@ -4174,7 +4179,7 @@ STATIC_INLINE jl_callptr_t jl_method_compiled_callptr(jl_method_instance_t *mi, 
 {
     jl_code_instance_t *codeinst = jl_atomic_load_relaxed(&mi->cache);
     for (; codeinst; codeinst = jl_atomic_load_relaxed(&codeinst->next)) {
-        if (codeinst->owner != jl_nothing)
+        if (codeinst->owner != jl_nothing || codeinst->def != (jl_value_t*)mi)
             continue;
         if (jl_atomic_load_relaxed(&codeinst->min_world) <= world && world <= jl_atomic_load_relaxed(&codeinst->max_world)) {
             jl_callptr_t invoke = jl_atomic_load_acquire(&codeinst->invoke);
@@ -4395,6 +4400,8 @@ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *src
     JL_LOCK(&mc->writelock);
     for (size_t i = 0; i < ncodeinsts; i++) {
         jl_code_instance_t *codeinst = (jl_code_instance_t*)jl_array_ptr_ref(codeinsts, i);
+        if (!jl_is_method_instance(codeinst->def))
+            continue;
         jl_method_instance_t *mi = (jl_method_instance_t*)codeinst->def;
         if (!jl_is_method(mi->def.method))
             continue;
@@ -5096,6 +5103,7 @@ JL_DLLEXPORT jl_value_t *jl_invoke(jl_value_t *F, jl_value_t **args, uint32_t na
 // so that from then on they go straight there.
 JL_DLLEXPORT jl_value_t *jl_invoke_deferred(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
 {
+    assert(is_plain_native_ci(codeinst));
     size_t world = jl_current_task->world_age;
     jl_method_instance_t *mfunc = jl_get_ci_mi(codeinst);
     jl_code_instance_t *compiled = NULL;
@@ -5121,8 +5129,10 @@ jl_value_t *jl_invoke_target(jl_value_t *F, jl_value_t **args, uint32_t nargs, j
     }
     if (invoke)
         return invoke(F, args, nargs, codeinst);
-    if (codeinst->owner != jl_nothing)
-        jl_error("Failed to invoke or compile external codeinst");
+    if (!is_plain_native_ci(codeinst))
+        jl_error(codeinst->owner != jl_nothing
+            ? "Failed to invoke or compile external codeinst"
+            : "Failed to invoke or compile ABI-overridden codeinst");
     return jl_invoke(F, args, nargs, jl_get_ci_mi(codeinst));
 }
 

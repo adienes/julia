@@ -2212,8 +2212,10 @@ JL_CALLABLE(jl_f_invoke)
         if (invoke) {
             return invoke(args[0], &args[2], nargs - 2, codeinst);
         } else {
-            if (codeinst->owner != jl_nothing) {
-                jl_error("Failed to invoke or compile external codeinst");
+            if (!is_plain_native_ci(codeinst)) {
+                jl_error(codeinst->owner != jl_nothing
+                    ? "Failed to invoke or compile external codeinst"
+                    : "Failed to invoke or compile ABI-overridden codeinst");
             }
             return jl_invoke(args[0], &args[2], nargs - 2, mi);
         }
