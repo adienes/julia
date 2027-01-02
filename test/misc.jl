@@ -2887,6 +2887,186 @@ end
         @test any(o -> o.kind === :callee_requires && o.status === :failed,
                   verify(m_bad_const_call, ()).obligations)
 
+        # Generic immutable struct piping (PhiNode, ifelse, ===, constants, @ensures)
+        struct MInterval
+            lo::Int
+            hi::Int
+        end
+        function m_clamp_interval(iv::MInterval, cond::Bool)
+            r = cond ? MInterval(iv.lo, iv.hi) : MInterval(0, 10)
+            return ifelse(r === MInterval(0, 10), r, MInterval(r.lo, r.hi))
+        end
+        @contract m_clamp_interval(iv::MInterval, cond::Bool) begin
+            @requires iv.lo <= iv.hi
+            @ensures r -> r.lo <= r.hi
+        end
+        @test_verified m_clamp_interval(MInterval, Bool)
+
+        # UnitRange argument + @inbounds loop (purely via generic immutable struct pipe)
+        function m_sum_range(a::Vector{Int}, r::UnitRange{Int})
+            s = 0
+            for i in r
+                @inbounds s += a[i]
+            end
+            return s
+        end
+        @contract m_sum_range(a::Vector{Int}, r::UnitRange{Int}) begin
+            @requires first(r) >= 1 && last(r) <= length(a)
+        end
+        @test_verified m_sum_range(Vector{Int}, UnitRange{Int})
+
+        # All-width integer & Bool Vector element modeling (`memoryrefget`/`memoryrefset!`)
+        function m_byte_roundtrip!(buf::Vector{UInt8}, x::UInt8)
+            buf[1] = x
+            return buf[1]
+        end
+        @contract m_byte_roundtrip!(buf::Vector{UInt8}, x::UInt8) begin
+            @requires length(buf) >= 1
+            @modifies buf
+            @ensures r -> r === x
+        end
+        @test_verified m_byte_roundtrip!(Vector{UInt8}, UInt8)
+
+        function m_bool_flip!(flags::Vector{Bool}, b::Bool)
+            flags[1] = !b
+            return flags[1]
+        end
+        @contract m_bool_flip!(flags::Vector{Bool}, b::Bool) begin
+            @requires length(flags) >= 1
+            @modifies flags
+            @ensures r -> r === !b
+        end
+        @test_verified m_bool_flip!(Vector{Bool}, Bool)
+
+        # @old(...) returning a Tuple across mutation
+        function m_swap_ends!(v::Vector{Int})
+            t = v[1]
+            v[1] = v[end]
+            v[end] = t
+            return nothing
+        end
+        @contract m_swap_ends!(v::Vector{Int}) begin
+            @requires length(v) >= 2
+            @modifies v
+            @ensures (v[1], v[end]) === (@old((v[1], v[end]))[2], @old((v[1], v[end]))[1])
+        end
+        @test_verified m_swap_ends!(Vector{Int})
+
+        # Immutable struct wrapping a Vector with `@modifies` framing (positive & aliasing negative)
+        struct MVecWrap
+            data::Vector{Int}
+        end
+        function m_write_wrap!(w::MVecWrap, other::Vector{Int}, x::Int)
+            w.data[1] = x
+            return other[1]
+        end
+        @contract m_write_wrap!(w::MVecWrap, other::Vector{Int}, x::Int) begin
+            @requires length(w.data) >= 1 && length(other) >= 1 && !Base.mightalias(w.data, other)
+            @modifies w
+            @ensures r -> r === @old(other[1])
+        end
+        @test_verified m_write_wrap!(MVecWrap, Vector{Int}, Int)
+
+        function m_write_wrap_alias!(w::MVecWrap, other::Vector{Int}, x::Int)
+            w.data[1] = x
+            return nothing
+        end
+        @contract m_write_wrap_alias!(w::MVecWrap, other::Vector{Int}, x::Int) begin
+            @requires length(w.data) >= 1 && length(other) >= 1
+            @modifies w
+        end
+        @test any(o -> o.kind === :modifies && o.status === :failed,
+                  verify(m_write_wrap_alias!, (MVecWrap, Vector{Int}, Int)).obligations)
+
+        # Soundness: per-width `shl_int` must NOT conflate UInt8 and UInt64 shifts (k=8 => 0 vs 256)
+        m_shl_cross_width(k::UInt8) = UInt64(Core.Intrinsics.shl_int(UInt8(1), k)) == Core.Intrinsics.shl_int(UInt64(1), UInt64(k))
+        @contract m_shl_cross_width(k::UInt8) @ensures r -> r
+        @test any(o -> o.kind === :ensures && o.status !== :proved,
+                  verify(m_shl_cross_width, (UInt8,)).obligations)
+
+        # Soundness: `@modifies` on unsupported try/catch CFG must emit `:unknown`, not pass vacuously
+        function m_try_mod!(v::Vector{Int})
+            try
+                v[1] = 1
+            catch
+            end
+            return nothing
+        end
+        @contract m_try_mod!(v::Vector{Int}) @modifies()
+        @test any(o -> o.kind === :modifies && o.status === :unknown,
+                  verify(m_try_mod!, (Vector{Int},)).obligations)
+
+        # Soundness (Claude audit): quoted IR node must not resolve as current function's Argument
+        m_cmp_arg(x::Core.Argument) = x === Core.Argument(2)
+        @contract m_cmp_arg(x::Core.Argument) @ensures r -> r
+        @test any(o -> o.kind === :ensures && o.status === :failed,
+                  verify(m_cmp_arg, (Core.Argument,)).obligations)
+
+        # Soundness (Claude audit): later throwing callee `@ensures` must not justify earlier `@inbounds`
+        @noinline function m_chk_bounds(v::Vector{Int}, i::Int)
+            (1 <= i <= length(v)) || error("oob")
+            return nothing
+        end
+        @contract m_chk_bounds(v::Vector{Int}, i::Int) @ensures 1 <= i <= length(v)
+        function m_read_then_chk(v::Vector{Int}, i::Int)
+            x = @inbounds v[i]
+            m_chk_bounds(v, i)
+            return x
+        end
+        @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition,
+                  verify(m_read_then_chk, (Vector{Int}, Int)).obligations)
+
+        # Soundness (Claude audit): unchecked `setfield!(a, :size, (1000,))` must not prove `@inbounds a[1000]`
+        function m_fake_resize!(a::Vector{Int})
+            setfield!(a, :size, (1000,))
+            return @inbounds a[1000]
+        end
+        @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition,
+                  verify(m_fake_resize!, (Vector{Int},)).obligations)
+
+        # Local fresh Memory writes satisfy `@modifies()`
+        function m_local_mem_sum(n::Int)
+            m = Memory{Int}(undef, n)
+            m[1] = 42
+            return m[1]
+        end
+        @contract m_local_mem_sum(n::Int) begin
+            @requires n >= 1
+            @modifies()
+            @ensures r -> r == 42
+        end
+        @test_verified m_local_mem_sum(Int)
+
+        # Soundness (Claude audit): Vararg callee `@requires` packs varargs into a Tuple
+        @noinline m_va_callee(xs::Tuple{Int, Int}...) = xs[1][1]
+        @contract m_va_callee(xs::Tuple{Int, Int}...) @requires xs[1] === xs[2]
+        m_va_caller(a::Int, c::Int, d::Int) = m_va_callee((a, a), (c, d))
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_va_caller, (Int, Int, Int)).obligations)
+
+        # Soundness (Claude audit): loop-local Memory must not be anchored as loop-invariant
+        function m_loop_local_mem(n::Int)
+            s = 0
+            for i in 1:n
+                m = Memory{Int}(undef, i == n ? 1 : n)
+                @inbounds s += m[i]
+            end
+            return s
+        end
+        @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition,
+                  audit_inbounds(m_loop_local_mem, (Int,)).obligations)
+
+        # Soundness (Claude audit): try/catch CFG always emits at least one `:unknown` obligation
+        function m_try_empty_report(v::Vector{Int}, x::Int)
+            try
+                return v[1] + m_pos_inc(x)
+            catch
+                return 0
+            end
+        end
+        @test any(o -> o.status === :unknown,
+                  verify(m_try_empty_report, (Vector{Int}, Int)).obligations)
+
         # Concurrent multi-threaded verification safety (zero TLS / global mutable caches)
         tasks = [Threads.@spawn verify(m_hist!, (Vector{Int}, Vector{Int}, Int, Int)) for _ in 1:4]
         for t in tasks
