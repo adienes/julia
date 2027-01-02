@@ -39,7 +39,7 @@ function _verify_mi(ctx::VerifyContext, mi::Core.MethodInstance, @nospecialize(f
     fname = f_opt !== nothing ? _callable_name(f_opt) : (m !== nothing ? m.name : :anonymous)
 
     if m !== nothing && !audit_only
-        key = (m, argtypes)
+        key = (m, mi.specTypes)
         if haskey(ctx.memo, key)
             return ctx.memo[key]
         end
@@ -67,13 +67,13 @@ function _verify_mi(ctx::VerifyContext, mi::Core.MethodInstance, @nospecialize(f
         end
         rep = _verify_single_ir(ctx, f_opt, argtypes, m, pair[1]::IRCode, pair[2], audit_only)
         if m !== nothing && !audit_only && !ctx.hit_cycle[]
-            ctx.memo[(m, argtypes)] = rep
+            ctx.memo[(m, mi.specTypes)] = rep
         end
         ctx.hit_cycle[] = ctx.hit_cycle[] || prev_cycle
         return rep
     finally
         if m !== nothing && !audit_only
-            delete!(ctx.verify_stack, (m, argtypes))
+            delete!(ctx.verify_stack, (m, mi.specTypes))
         end
     end
 end
@@ -111,8 +111,9 @@ function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(a
         return VerificationReport(fname, m, argtypes, obligations, warnings, true)
     end
 
-    if cmeta !== nothing && !audit_only && f !== nothing
-        pred_arg_ts = cmeta.has_self_param ? (typeof(f), argtypes...) : argtypes
+    self_t = widenconst(ir.argtypes[1])
+    if cmeta !== nothing && !audit_only
+        pred_arg_ts = cmeta.has_self_param ? (self_t, argtypes...) : argtypes
         for cl in cmeta.requires
             rc = check_rcjulia(cl.pred_fn, pred_arg_ts; world=ctx.world)
             if !rc.ok
@@ -169,6 +170,7 @@ function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(a
             Tuple{String, String}[], Tuple{String, String, String}[], false, "false",
             false, String[], false, Tuple{Int, String, SymVal, HeapState}[],
             Tuple{Int, String}[], Dict{Int, Int}(),
+            DeferredCallCheck[],
             false, nothing
         )
 
@@ -177,12 +179,12 @@ function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(a
             if i == 1 && (cmeta === nothing || !cmeta.has_self_param)
                 push!(enc.arg_vals, sym_unknown())
             else
-                push!(enc.arg_vals, _make_sym_for_type!(enc, ir.argtypes[i], arg_names[i], entry_heap))
+                push!(enc.arg_vals, _make_sym!(enc, ir.argtypes[i], arg_names[i]; register_heap=entry_heap))
             end
         end
 
-        if cmeta !== nothing && !isempty(cmeta.requires) && rcjulia_ok && f !== nothing
-            pred_arg_ts = cmeta.has_self_param ? (typeof(f), argtypes...) : argtypes
+        if cmeta !== nothing && !isempty(cmeta.requires) && rcjulia_ok
+            pred_arg_ts = cmeta.has_self_param ? (self_t, argtypes...) : argtypes
             pred_svs = cmeta.has_self_param ? enc.arg_vals : enc.arg_vals[2:end]
             for cl in cmeta.requires
                 p_expr, err = _encode_predicate_clause(enc, cl.pred_fn, pred_arg_ts, pred_svs, entry_heap, entry_heap)
@@ -201,10 +203,11 @@ function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(a
             return VerificationReport(fname, m, argtypes, enc.obligations, warnings, rcjulia_ok)
         end
 
+        _check_deferred_requires!(enc)
         _check_boundscheck_obligations!(enc)
 
-        if cmeta !== nothing && !audit_only && f !== nothing
-            _check_ensures_obligations!(enc, cmeta, argtypes, ret_t, f)
+        if cmeta !== nothing && !audit_only
+            _check_ensures_obligations!(enc, cmeta, argtypes, ret_t, self_t)
             _check_modifies_obligations!(enc, cmeta)
         end
 

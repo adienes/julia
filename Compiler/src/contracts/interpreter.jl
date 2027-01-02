@@ -127,8 +127,8 @@ end
 struct VerifyContext
     world::UInt
     interp::ContractsInterpreter
-    verify_stack::Set{Tuple{Method, Tuple}}
-    memo::Dict{Tuple{Method, Tuple}, VerificationReport}
+    verify_stack::Set{Tuple{Method, Any}}
+    memo::Dict{Tuple{Method, Any}, VerificationReport}
     hit_cycle::Base.RefValue{Bool}
     z3_path::String
     timeout_ms::Int
@@ -138,8 +138,8 @@ function VerifyContext(; world::UInt=Base.get_world_counter(),
                          z3_path::String=_find_z3(),
                          timeout_ms::Int=2000)
     return VerifyContext(world, ContractsInterpreter(world),
-                         Set{Tuple{Method, Tuple}}(),
-                         Dict{Tuple{Method, Tuple}, VerificationReport}(),
+                         Set{Tuple{Method, Any}}(),
+                         Dict{Tuple{Method, Any}, VerificationReport}(),
                          Ref(false), z3_path, timeout_ms)
 end
 

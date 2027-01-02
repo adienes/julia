@@ -55,6 +55,39 @@ function _suggest_noalias(enc::SMTEncoder, query::String, model::Dict{String, An
     return ""
 end
 
+function _check_deferred_requires!(enc::SMTEncoder)
+    for dc in enc.deferred_calls
+        file, line = _stmt_location(enc.ir, dc.stmt_idx)
+        reqs_ok = !dc.has_unencodable_req
+        for (desc, query) in dc.reqs
+            status, model = z3_check_sat!(enc.z3, query; model_exprs=enc.model_vars)
+            if status === :unsat
+                push!(enc.obligations, VerificationObligation(
+                    :callee_requires, :proved, dc.stmt_idx, file, line, desc, "", String[]))
+            elseif status === :sat
+                reqs_ok = false
+                ce = _format_counterexample(enc, model)
+                sugg = _suggest_noalias(enc, query, model)
+                push!(enc.obligations, VerificationObligation(
+                    :callee_requires, :failed, dc.stmt_idx, file, line, desc, sugg,
+                    isempty(ce) ? String[] : String[ce]))
+            else
+                reqs_ok = false
+                push!(enc.obligations, VerificationObligation(
+                    :callee_requires, :unknown, dc.stmt_idx, file, line, desc, "",
+                    String["Z3 returned unknown/timeout"]))
+            end
+        end
+        if dc.is_inbounds
+            ok = dc.callee_ok && reqs_ok
+            push!(enc.obligations, VerificationObligation(
+                :inbounds_call, ok ? :proved : :needs_precondition, dc.stmt_idx, file, line,
+                "`@inbounds` call to $(dc.func_name)", "", String[]))
+        end
+    end
+    return nothing
+end
+
 function _check_boundscheck_obligations!(enc::SMTEncoder)
     checked_bc_ids = Set{Int}()
     for idx in sort!(collect(keys(enc.bc_sites)))
@@ -134,9 +167,9 @@ function _check_boundscheck_obligations!(enc::SMTEncoder)
 end
 
 function _check_ensures_obligations!(enc::SMTEncoder, cmeta, argtypes::Tuple,
-                                     @nospecialize(ret_t), @nospecialize(f))
+                                     @nospecialize(ret_t), @nospecialize(self_t))
     isempty(cmeta.ensures) && return nothing
-    pred_arg_ts = cmeta.has_self_param ? (typeof(f), argtypes...) : argtypes
+    pred_arg_ts = cmeta.has_self_param ? (self_t, argtypes...) : argtypes
     pred_base_svs = cmeta.has_self_param ? enc.arg_vals : enc.arg_vals[2:end]
     ens_arg_ts = (ret_t, pred_arg_ts...)
 

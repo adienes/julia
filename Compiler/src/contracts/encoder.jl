@@ -3,6 +3,15 @@
 # Faithful `Memory` + `Array` + immutable-struct `IRCode` -> SMT-LIB2 encoder,
 # shared by verified bodies, `@requires`/`@ensures` predicates, and `@old(...)`.
 
+struct DeferredCallCheck
+    stmt_idx::Int
+    func_name::Symbol
+    is_inbounds::Bool
+    callee_ok::Bool
+    has_unencodable_req::Bool
+    reqs::Vector{Tuple{String, String}} # (desc, query)
+end
+
 mutable struct SMTEncoder
     z3::Z3Session
     ctx::VerifyContext
@@ -38,6 +47,7 @@ mutable struct SMTEncoder
     returns::Vector{Tuple{Int, String, SymVal, HeapState}}
     arr_invs::Vector{Tuple{Int, String}}
     bc_used::Dict{Int, Int}
+    deferred_calls::Vector{DeferredCallCheck}
     is_predicate::Bool
     old_heap::Union{Nothing, HeapState}
 end
@@ -214,56 +224,111 @@ function _make_arg_names(ir::IRCode, m::Union{Method, Nothing})
     return names
 end
 
-function _make_sym_for_type!(enc::SMTEncoder, @nospecialize(T), label::String, heap::HeapState, depth::Int=0)
+# Re-assert array invariants and TBAA on `heap` ONLY for arrays whose metadata was
+# freshly overwritten (`target_arrs === nothing` means all arrays, i.e., full havoc).
+# Never re-assert on unmodified arrays, so a later framed call cannot retroactively
+# discharge an earlier unchecked `setfield!(a, :size, ...)` invariant.
+function _reassert_heap_invariants!(enc::SMTEncoder, reach::String, heap::HeapState,
+                                    target_arrs=nothing)
+    for (a, _) in enc.arrays
+        if target_arrs !== nothing && !(a.expr in target_arrs)
+            continue
+        end
+        _assert_arr_invariants!(enc, reach, heap, a)
+        me = "(select $(heap.arr_mem) $(a.expr))"
+        for (pa, _) in enc.arrays
+            pa.expr == a.expr && continue
+            _assert_mem_tbaa!(enc, reach, me, a.eltype, "(select $(heap.arr_mem) $(pa.expr))", pa.eltype)
+        end
+        for (pm, _) in enc.memories
+            _assert_mem_tbaa!(enc, reach, me, a.eltype, pm.expr, pm.eltype)
+        end
+    end
+    return nothing
+end
+
+function _frame_unmodified_heap!(enc::SMTEncoder, reach::String,
+                                 pre_heap::HeapState, post_heap::HeapState,
+                                 mod_arr_exprs, mod_mem_exprs;
+                                 frame_arrs::Bool=true, frame_mems::Bool=true)
+    if frame_arrs
+        for (a, _) in enc.arrays
+            neq_arr = _and_expr(["(not (= $(a.expr) $ma))" for ma in mod_arr_exprs])
+            assume!(enc, "(and $reach $neq_arr)",
+                    "(and (= (select $(post_heap.arr_mem) $(a.expr)) (select $(pre_heap.arr_mem) $(a.expr))) (= (select $(post_heap.arr_off) $(a.expr)) (select $(pre_heap.arr_off) $(a.expr))) (= (select $(post_heap.arr_len) $(a.expr)) (select $(pre_heap.arr_len) $(a.expr))) (= (select $(post_heap.arr_dim) $(a.expr)) (select $(pre_heap.arr_dim) $(a.expr))))")
+        end
+    end
+    if frame_mems
+        for (a, _) in enc.arrays
+            a_mem = "(select $(pre_heap.arr_mem) $(a.expr))"
+            neq_mem = _and_expr(["(not (= $a_mem $mm))" for mm in mod_mem_exprs])
+            assume!(enc, "(and $reach $neq_mem)",
+                    "(= (select $(post_heap.data) $a_mem) (select $(pre_heap.data) $a_mem))")
+        end
+        for (m, _) in enc.memories
+            neq_mem = _and_expr(["(not (= $(m.expr) $mm))" for mm in mod_mem_exprs])
+            assume!(enc, "(and $reach $neq_mem)",
+                    "(= (select $(post_heap.data) $(m.expr)) (select $(pre_heap.data) $(m.expr)))")
+        end
+    end
+    return nothing
+end
+
+function _make_sym!(enc::SMTEncoder, @nospecialize(T), label::String;
+                    register_heap::Union{Nothing, HeapState}=nothing, depth::Int=0)
     WT = widenconst(T)
+    reg = register_heap !== nothing
     if WT === Bool
         nm = fresh_bool!(enc, label)
-        !enc.is_predicate && push!(enc.model_vars, (label, nm, 0))
+        reg && !enc.is_predicate && push!(enc.model_vars, (label, nm, 0))
         return sym_bool(nm)
     end
     bits, is_u = _int_type_info(WT)
     if bits > 0
         nm = fresh_int!(enc, label, bits, is_u)
-        !enc.is_predicate && push!(enc.model_vars, (label, nm, bits))
+        reg && !enc.is_predicate && push!(enc.model_vars, (label, nm, bits))
         return sym_int(nm, bits; is_unsigned=is_u)
     end
     if WT isa DataType && WT <: Array
         nm = fresh_obj_id!(enc, label)
-        elT = _array_eltype(WT)
-        nd = try ndims(WT) catch; 1 end
-        a = sym_arr(nm, elT, nd)
-        register_array!(enc, a, label, "true", heap)
+        a = sym_arr(nm, _array_eltype(WT), try ndims(WT) catch; 1 end)
+        reg && register_array!(enc, a, label, "true", register_heap::HeapState)
         return a
     end
     if WT isa DataType && WT <: GenericMemory
         nm = fresh_obj_id!(enc, label)
-        elT = _array_eltype(WT)
-        m = sym_mem(nm, elT)
-        register_memory!(enc, m, label, "true"; heap=heap)
+        m = sym_mem(nm, _array_eltype(WT))
+        reg && register_memory!(enc, m, label, "true"; heap=register_heap::HeapState)
         return m
     end
     if WT isa DataType && WT <: GenericMemoryRef
         elT = _array_eltype(WT)
         nm = fresh_obj_id!(enc, "$(label)_mem")
-        m = sym_mem(nm, elT)
-        register_memory!(enc, m, "$(label)_mem", "true"; heap=heap)
         off = fresh_int!(enc, "$(label)_off", 64)
-        assume!(enc, "true", "(and (>= $off 1) (<= $off (+ (mem_len $nm) 1)))")
-        !enc.is_predicate && push!(enc.model_vars, ("offset($label)", off, 64))
+        if reg
+            register_memory!(enc, sym_mem(nm, elT), "$(label)_mem", "true"; heap=register_heap::HeapState)
+            assume!(enc, "true", "(and (>= $off 1) (<= $off (+ (mem_len $nm) 1)))")
+            !enc.is_predicate && push!(enc.model_vars, ("offset($label)", off, 64))
+        end
         return sym_memref(nm, off, elT)
     end
     depth >= 3 && return sym_unknown()
     if WT isa DataType && WT <: Tuple && isconcretetype(WT) && length(WT.parameters) <= 8
-        flds = SymVal[_make_sym_for_type!(enc, WT.parameters[k], "$(label)[$k]", heap, depth + 1) for k in 1:length(WT.parameters)]
+        flds = SymVal[_make_sym!(enc, WT.parameters[k], "$(label)[$k]";
+                                 register_heap=register_heap, depth=depth + 1) for k in 1:length(WT.parameters)]
         return sym_tuple(flds)
     end
     if WT isa DataType && isconcretetype(WT) && !ismutabletype(WT) && fieldcount(WT) > 0 && fieldcount(WT) <= 8
         fnames = Symbol[fieldname(WT, k) for k in 1:fieldcount(WT)]
-        flds = SymVal[_make_sym_for_type!(enc, fieldtype(WT, k), "$(label).$(fnames[k])", heap, depth + 1) for k in 1:fieldcount(WT)]
+        flds = SymVal[_make_sym!(enc, fieldtype(WT, k), "$(label).$(fnames[k])";
+                                 register_heap=register_heap, depth=depth + 1) for k in 1:fieldcount(WT)]
         return sym_struct(flds, fnames, WT)
     end
     return sym_unknown()
 end
+
+_fresh_for_stmt!(enc::SMTEncoder, @nospecialize(T), base::String) =
+    _make_sym!(enc, T, base)
 
 function _const_sym(@nospecialize(v), depth::Int=0)
     v isa Bool && return sym_bool(v ? "true" : "false")
@@ -314,17 +379,7 @@ function _havoc_all_heap!(enc::SMTEncoder, idx::Int, reach::String)
     nad = fresh_arr_arr_int!(enc, "had$idx")
     nd  = fresh_arr_arr_int!(enc, "hdata$idx")
     h = HeapState(nam, nao, nal, nad, nd)
-    for (a, _) in enc.arrays
-        _assert_arr_invariants!(enc, reach, h, a)
-        me = "(select $nam $(a.expr))"
-        for (pa, _) in enc.arrays
-            pa.expr == a.expr && continue
-            _assert_mem_tbaa!(enc, reach, me, a.eltype, "(select $nam $(pa.expr))", pa.eltype)
-        end
-        for (pm, _) in enc.memories
-            _assert_mem_tbaa!(enc, reach, me, a.eltype, pm.expr, pm.eltype)
-        end
-    end
+    _reassert_heap_invariants!(enc, reach, h)
     enc.unknown_mutation = true
     enc.unknown_mutation_cond = "(or $(enc.unknown_mutation_cond) $reach)"
     return h
@@ -367,12 +422,10 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
             end
             # `ptr_or_offset` is a raw byte/pointer offset (NOT the 1-based element offset!) -> fresh unconstrained
             return _fresh_for_stmt!(enc, res_t, "mrf$idx"), new_heap, throw_cond
-        elseif obj.kind === :tuple && fld isa Integer && obj.fields !== nothing
-            1 <= fld <= length(obj.fields) && return obj.fields[fld], new_heap, throw_cond
-        elseif obj.kind === :struct && obj.fields !== nothing && obj.fnames !== nothing
+        elseif obj.kind === :struct && obj.fields !== nothing
             if fld isa Integer && 1 <= fld <= length(obj.fields)
                 return obj.fields[fld], new_heap, throw_cond
-            elseif fld isa Symbol
+            elseif fld isa Symbol && obj.fnames !== nothing
                 fi = findfirst(==(fld), obj.fnames)
                 fi !== nothing && return obj.fields[fi], new_heap, throw_cond
             end
@@ -389,7 +442,7 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
         if obj.kind === :arr && fld === :size
             nl = fresh_arr_int!(enc, "len$idx")
             ndm = fresh_arr_arr_int!(enc, "dim$idx")
-            if val.kind === :tuple && val.fields !== nothing && !isempty(val.fields) && all(f -> f.kind === :int && f.bits == 64 && !f.is_unsigned, val.fields)
+            if val.kind === :struct && val.eltype === Tuple && val.fields !== nothing && !isempty(val.fields) && all(f -> f.kind === :int && f.bits == 64 && !f.is_unsigned, val.fields)
                 k = length(val.fields)
                 new_len = k == 1 ? val.fields[1].expr :
                           k == 2 ? "(wrap64 (* $(val.fields[1].expr) $(val.fields[2].expr)))" :
@@ -741,40 +794,6 @@ function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), ra
     return _fresh_for_stmt!(enc, res_t, "op$idx"), new_heap, throw_cond
 end
 
-function _fresh_for_stmt!(enc::SMTEncoder, @nospecialize(T), base::String, depth::Int=0)
-    WT = widenconst(T)
-    if WT === Bool
-        return sym_bool(fresh_bool!(enc, base))
-    end
-    bits, is_u = _int_type_info(WT)
-    if bits > 0
-        return sym_int(fresh_int!(enc, base, bits, is_u), bits; is_unsigned=is_u)
-    end
-    if WT isa DataType && WT <: Array
-        nm = fresh_obj_id!(enc, base)
-        nd = try ndims(WT) catch; 1 end
-        return sym_arr(nm, _array_eltype(WT), nd)
-    end
-    if WT isa DataType && WT <: GenericMemory
-        nm = fresh_obj_id!(enc, base)
-        return sym_mem(nm, _array_eltype(WT))
-    end
-    if WT isa DataType && WT <: GenericMemoryRef
-        return sym_memref(fresh_obj_id!(enc, "$(base)_m"), fresh_int!(enc, "$(base)_o", 64), _array_eltype(WT))
-    end
-    depth >= 3 && return sym_unknown()
-    if WT isa DataType && WT <: Tuple && isconcretetype(WT) && length(WT.parameters) <= 8
-        flds = SymVal[_fresh_for_stmt!(enc, WT.parameters[k], "$(base)_$k", depth + 1) for k in 1:length(WT.parameters)]
-        return sym_tuple(flds)
-    end
-    if WT isa DataType && isconcretetype(WT) && !ismutabletype(WT) && fieldcount(WT) > 0 && fieldcount(WT) <= 8
-        fnames = Symbol[fieldname(WT, k) for k in 1:fieldcount(WT)]
-        flds = SymVal[_fresh_for_stmt!(enc, fieldtype(WT, k), "$(base)_$(fnames[k])", depth + 1) for k in 1:fieldcount(WT)]
-        return sym_struct(flds, fnames, WT)
-    end
-    return sym_unknown()
-end
-
 # ----------------------------------------------------------------------------
 # Inline predicate & `@old` sub-IR encoding (reuses the same `SMTEncoder`)
 # ----------------------------------------------------------------------------
@@ -817,6 +836,7 @@ function _encode_sub_ir(enc::SMTEncoder, sub_fn, sub_argtypes::Tuple,
         Tuple{String, String}[], Tuple{String, String, String}[], false, "false",
         false, String[], false, Tuple{Int, String, SymVal, HeapState}[],
         Tuple{Int, String}[], Dict{Int, Int}(),
+        DeferredCallCheck[],
         true, pre_heap
     )
     _encode_cfg!(sub)
@@ -972,7 +992,7 @@ function _encode_block_stmts!(enc::SMTEncoder, bb_idx::Int, reach::String, heap:
                 off_e = (ref_sv.kind === :memref && !isempty(ref_sv.ref_off)) ? ref_sv.ref_off : fresh_int!(enc, "newoff$idx", 64)
                 z3_send!(enc.z3, "(assert (= $nam (store $(cur_heap.arr_mem) $nm $mem_e)))")
                 z3_send!(enc.z3, "(assert (= $nao (store $(cur_heap.arr_off) $nm $off_e)))")
-                if sz_sv.kind === :tuple && sz_sv.fields !== nothing && !isempty(sz_sv.fields) && all(f -> f.kind === :int && f.bits == 64 && !f.is_unsigned, sz_sv.fields)
+                if sz_sv.kind === :struct && sz_sv.eltype === Tuple && sz_sv.fields !== nothing && !isempty(sz_sv.fields) && all(f -> f.kind === :int && f.bits == 64 && !f.is_unsigned, sz_sv.fields)
                     k = length(sz_sv.fields)
                     new_len = k == 1 ? sz_sv.fields[1].expr :
                               k == 2 ? "(wrap64 (* $(sz_sv.fields[1].expr) $(sz_sv.fields[2].expr)))" :
@@ -1031,11 +1051,11 @@ function _encode_block_stmts!(enc::SMTEncoder, bb_idx::Int, reach::String, heap:
                 end
                 continue
             end
-            if res_t === Union{}
-                threw = "true"
-                continue
-            end
             if Meta.isexpr(st, :call)
+                if res_t === Union{}
+                    threw = "true"
+                    continue
+                end
                 svs = SymVal[_resolve_val(enc, a) for a in raw_args]
                 if callee isa Core.Builtin || callee isa Core.IntrinsicFunction
                     sv, cur_heap, tcond = _encode_builtin_or_intrinsic(enc, callee, raw_args, svs, idx, cur_heap, stmt_reach, !in_unchecked_bc)
@@ -1052,8 +1072,11 @@ function _encode_block_stmts!(enc::SMTEncoder, bb_idx::Int, reach::String, heap:
                     push!(enc.unmodeled_reasons, "dynamic call at %$idx")
                 end
             else
+                # Encode `:invoke` even when `res_t === Union{}` so callee `@requires` are still checked!
                 cur_heap, tcond = _encode_invoke!(enc, st, idx, res_t, stmt_reach, cur_heap, in_unchecked_bc)
-                if tcond != "false"
+                if res_t === Union{}
+                    threw = "true"
+                elseif tcond != "false"
                     threw = threw == "false" ? tcond : "(or $threw $tcond)"
                 end
             end
@@ -1110,16 +1133,15 @@ function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_
     svs = SymVal[_resolve_val(enc, a) for a in raw_args]
 
     is_effect_free = has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
-    is_nothrow_call = has_flag(enc.ir.stmts.flag[idx], IR_FLAG_NOTHROW)
-    if st.args[1] isa Core.CodeInstance
+    if !is_effect_free && st.args[1] isa Core.CodeInstance
         ieff = decode_effects((st.args[1]::Core.CodeInstance).ipo_purity_bits)
-        is_effect_free || (is_effect_free = (ieff.effect_free === ALWAYS_TRUE))
-        is_nothrow_call || (is_nothrow_call = ieff.nothrow)
+        is_effect_free = (ieff.effect_free === ALWAYS_TRUE)
     end
 
     cmeta = (mi !== nothing && mi.def isa Method) ? _contract_of(mi.def::Method; world=enc.ctx.world) : nothing
 
     if cmeta === nothing
+        res_t === Union{} && return pre_heap, "false"
         enc.has_unmodeled = true
         push!(enc.unmodeled_reasons, string("uncontracted call to ", callee))
         if !enc.is_predicate && has_flag(enc.ir.stmts.flag[idx], IR_FLAG_INBOUNDS)
@@ -1142,66 +1164,58 @@ function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_
         end
     end
     arg_ts = Tuple(try widenconst(argextype(a, enc.ir)) catch; Any end for a in raw_args)
-    pred_arg_ts = cmeta.has_self_param ? (typeof(callee), arg_ts...) : arg_ts
-    pred_svs = cmeta.has_self_param ? SymVal[sym_unknown(), svs...] : svs
+    self_t = try widenconst(argextype(st.args[2], enc.ir)) catch; Any end
+    self_sv = _resolve_val(enc, st.args[2])
+    pred_arg_ts = cmeta.has_self_param ? (self_t, arg_ts...) : arg_ts
+    pred_svs = cmeta.has_self_param ? SymVal[self_sv, svs...] : svs
 
-    # Check every `@requires` clause at this call site
-    all_req_proved = true
+    # Verify the exact invoked `MethodInstance` `mi`
+    callee_ok = false
+    if cmeta.is_axiom
+        callee_ok = true
+    elseif !enc.is_predicate || isempty(cmeta.requires)
+        callee_f = (callee isa SSAValue || callee isa Argument) ? nothing : callee
+        sub_rep = _verify_mi(enc.ctx, mi, callee_f; audit_only=false)
+        callee_ok = _is_report_clean(sub_rep)
+    end
+
+    # Encode every `@requires` clause at `pre_heap` and defer Z3 discharge until after `_encode_cfg!`
+    # (so loop invariants are available). Guard callee framing and `@ensures` with `req_guard`
+    # so a callee's postcondition can never circularly bootstrap its own precondition.
+    is_inbounds = !enc.is_predicate && has_flag(enc.ir.stmts.flag[idx], IR_FLAG_INBOUNDS)
+    req_exprs = String[]
+    req_checks = Tuple{String, String}[]
+    all_req_encodable = true
     if !isempty(cmeta.requires)
         if enc.is_predicate
-            all_req_proved = false
+            all_req_encodable = false
         else
             for cl in cmeta.requires
                 p_expr, err = _encode_predicate_clause(enc, cl.pred_fn, pred_arg_ts, pred_svs, pre_heap, pre_heap)
-                file, line = _stmt_location(enc.ir, idx)
+                desc = "$(cmeta.func_name) `@requires $(cl.expr_str)`"
                 if p_expr === nothing
-                    all_req_proved = false
+                    all_req_encodable = false
+                    file, line = _stmt_location(enc.ir, idx)
                     push!(enc.obligations, VerificationObligation(
-                        :callee_requires, :unknown, idx, file, line,
-                        "$(cmeta.func_name) `@requires $(cl.expr_str)`", "", String[err]))
+                        :callee_requires, :unknown, idx, file, line, desc, "", String[err]))
                 else
-                    status, model = z3_check_sat!(enc.z3, "(and $reach (not $p_expr))"; model_exprs=enc.model_vars)
-                    if status === :unsat
-                        push!(enc.obligations, VerificationObligation(
-                            :callee_requires, :proved, idx, file, line,
-                            "$(cmeta.func_name) `@requires $(cl.expr_str)`", "", String[]))
-                    elseif status === :sat
-                        all_req_proved = false
-                        ce = _format_counterexample(enc, model)
-                        push!(enc.obligations, VerificationObligation(
-                            :callee_requires, :failed, idx, file, line,
-                            "$(cmeta.func_name) `@requires $(cl.expr_str)`", "",
-                            isempty(ce) ? String[] : String[ce]))
-                    else
-                        all_req_proved = false
-                        push!(enc.obligations, VerificationObligation(
-                            :callee_requires, :unknown, idx, file, line,
-                            "$(cmeta.func_name) `@requires $(cl.expr_str)`", "", String["Z3 returned unknown/timeout"]))
-                    end
+                    push!(req_exprs, p_expr)
+                    push!(req_checks, (desc, "(and $reach (not $p_expr))"))
                 end
             end
         end
     end
-
-    # Verify the exact invoked `MethodInstance` `mi`
-    established = false
-    if all_req_proved && mi !== nothing
-        if cmeta.is_axiom
-            established = true
-        else
-            sub_rep = _verify_mi(enc.ctx, mi, callee; audit_only=false)
-            established = _is_report_clean(sub_rep)
-        end
+    if !enc.is_predicate && (is_inbounds || !isempty(req_checks))
+        push!(enc.deferred_calls, DeferredCallCheck(
+            idx, cmeta.func_name, is_inbounds, callee_ok, !all_req_encodable, req_checks))
     end
 
-    if !enc.is_predicate && has_flag(enc.ir.stmts.flag[idx], IR_FLAG_INBOUNDS)
-        file, line = _stmt_location(enc.ir, idx)
-        push!(enc.obligations, VerificationObligation(
-            :inbounds_call, established ? :proved : :needs_precondition, idx, file, line,
-            "`@inbounds` call to $(cmeta.func_name)", "", String[]))
-    end
+    established = callee_ok && all_req_encodable
+    req_conj = _and_expr(req_exprs)
+    req_guard = isempty(req_exprs) ? reach : "(and $reach $req_conj)"
 
-    # Apply heap transition (`@modifies` framing only if all listed targets resolve to tracked arrays/memories)
+    # Apply heap transition (`@modifies` framing only if all listed targets resolve to tracked arrays/memories).
+    # When `@requires` could fail, any unlisted mutation is possible on `(and $reach (not $req_conj))`.
     post_heap = pre_heap
     if !is_effect_free && !in_unchecked_bc
         if established && cmeta.modifies !== nothing
@@ -1222,17 +1236,23 @@ function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_
             end
             if !all_targets_tracked
                 post_heap = _havoc_all_heap!(enc, idx, reach)
-            elseif isempty(mod_arrs) && isempty(mod_mems)
+            elseif isempty(mod_arrs) && isempty(mod_mems) && isempty(req_exprs)
                 post_heap = pre_heap
             else
+                if !isempty(req_exprs)
+                    enc.unknown_mutation = true
+                    enc.unknown_mutation_cond = "(or $(enc.unknown_mutation_cond) (and $reach (not $req_conj)))"
+                end
                 nam = fresh_arr_int!(enc, "mam_c$idx")
                 nao = fresh_arr_int!(enc, "mao_c$idx")
                 nal = fresh_arr_int!(enc, "mal_c$idx")
                 nad = fresh_arr_arr_int!(enc, "mad_c$idx")
                 ndt = fresh_arr_arr_int!(enc, "mdata_c$idx")
                 post_heap = HeapState(nam, nao, nal, nad, ndt)
+                mod_arr_exprs = String[]
                 mod_mem_exprs = String[]
                 for ma in mod_arrs
+                    push!(mod_arr_exprs, ma.expr)
                     push!(enc.resized_arrs, (ma.expr, reach))
                     push!(enc.written_mems, ("(select $(pre_heap.arr_mem) $(ma.expr))", reach, pre_heap.arr_mem))
                     push!(mod_mem_exprs, "(select $(pre_heap.arr_mem) $(ma.expr))")
@@ -1243,29 +1263,12 @@ function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_
                 end
                 if cmeta.is_axiom
                     for ma in mod_arrs
-                        assume!(enc, reach, "(or (= (select $nam $(ma.expr)) (select $(pre_heap.arr_mem) $(ma.expr))) (mem_fresh (select $nam $(ma.expr))))")
+                        assume!(enc, req_guard, "(or (= (select $nam $(ma.expr)) (select $(pre_heap.arr_mem) $(ma.expr))) (mem_fresh (select $nam $(ma.expr))))")
                     end
                 end
-                for (a, _) in enc.arrays
-                    _assert_arr_invariants!(enc, reach, post_heap, a)
-                    neq_arr = isempty(mod_arrs) ? "true" : _and_expr(["(not (= $(a.expr) $(ma.expr)))" for ma in mod_arrs])
-                    assume!(enc, "(and $reach $neq_arr)",
-                            "(and (= (select $nam $(a.expr)) (select $(pre_heap.arr_mem) $(a.expr))) (= (select $nao $(a.expr)) (select $(pre_heap.arr_off) $(a.expr))) (= (select $nal $(a.expr)) (select $(pre_heap.arr_len) $(a.expr))) (= (select $nad $(a.expr)) (select $(pre_heap.arr_dim) $(a.expr))))")
-                    a_mem = "(select $(pre_heap.arr_mem) $(a.expr))"
-                    neq_mem = _and_expr(["(not (= $a_mem $mm))" for mm in mod_mem_exprs])
-                    assume!(enc, "(and $reach $neq_mem)",
-                            "(= (select $ndt $a_mem) (select $(pre_heap.data) $a_mem))")
-                    a_post_mem = "(select $nam $(a.expr))"
-                    for (pa, _) in enc.arrays
-                        pa.expr == a.expr && continue
-                        _assert_mem_tbaa!(enc, reach, a_post_mem, a.eltype, "(select $nam $(pa.expr))", pa.eltype)
-                    end
-                end
-                for (m, _) in enc.memories
-                    neq_mem = _and_expr(["(not (= $(m.expr) $mm))" for mm in mod_mem_exprs])
-                    assume!(enc, "(and $reach $neq_mem)",
-                            "(= (select $ndt $(m.expr)) (select $(pre_heap.data) $(m.expr)))")
-                end
+                # Only assert invariants on modified arrays (not unmodified ones, which inherit pre_heap).
+                _reassert_heap_invariants!(enc, req_guard, post_heap, mod_arr_exprs)
+                _frame_unmodified_heap!(enc, req_guard, pre_heap, post_heap, mod_arr_exprs, mod_mem_exprs)
             end
         else
             post_heap = _havoc_all_heap!(enc, idx, reach)
@@ -1274,11 +1277,13 @@ function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_
 
     tcond = "false"
     if established && !isempty(cmeta.ensures)
-        ens_reach = reach
-        if !is_nothrow_call
+        ens_reach = req_guard
+        if !enc.is_predicate
+            # Even a `:nothrow` callee may fail to terminate; guard `@ensures` with a fresh
+            # `returned` Bool so a later non-terminating call cannot justify an earlier check.
             returned = fresh_bool!(enc, "ret$idx")
             tcond = "(not $returned)"
-            ens_reach = "(and $reach $returned)"
+            ens_reach = "(and $req_guard $returned)"
         end
         ens_arg_ts = (res_t, pred_arg_ts...)
         ens_svs = SymVal[ret_sv, pred_svs...]

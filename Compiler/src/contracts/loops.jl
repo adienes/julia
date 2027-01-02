@@ -137,7 +137,7 @@ function _collect_houdini_candidates(enc::SMTEncoder, loop::NaturalLoop,
             push!(int64_phis, pid)
         elseif sv.kind === :bool
             push!(bool_phis, pid)
-        elseif sv.kind === :tuple || sv.kind === :struct || sv.kind === :memref
+        elseif sv.kind === :struct || sv.kind === :memref
             _sym_collect_int64_exprs!(extra_int64_exprs, sv)
         end
     end
@@ -387,36 +387,16 @@ function _encode_natural_loop!(enc::SMTEncoder, loop::NaturalLoop, encoded::BitV
     loop_heap = HeapState(am, ao, al, ad, dt)
 
     if resized_any || !isempty(resized_arrs)
-        for (a, _) in enc.arrays
-            _assert_arr_invariants!(enc, entry_reach, loop_heap, a)
-            if !resized_any && !isempty(resized_arrs)
-                neq = _and_expr(["(not (= $(a.expr) $r))" for r in resized_arrs])
-                assume!(enc, "(and $entry_reach $neq)",
-                        "(and (= (select $am $(a.expr)) (select $(pre_heap.arr_mem) $(a.expr))) (= (select $ao $(a.expr)) (select $(pre_heap.arr_off) $(a.expr))) (= (select $al $(a.expr)) (select $(pre_heap.arr_len) $(a.expr))) (= (select $ad $(a.expr)) (select $(pre_heap.arr_dim) $(a.expr))))")
-            end
-            me = "(select $am $(a.expr))"
-            for (pa, _) in enc.arrays
-                pa.expr == a.expr && continue
-                _assert_mem_tbaa!(enc, entry_reach, me, a.eltype, "(select $am $(pa.expr))", pa.eltype)
-            end
-            for (pm, _) in enc.memories
-                _assert_mem_tbaa!(enc, entry_reach, me, a.eltype, pm.expr, pm.eltype)
-            end
+        _reassert_heap_invariants!(enc, entry_reach, loop_heap, resized_any ? nothing : resized_arrs)
+        if !resized_any && !isempty(resized_arrs)
+            _frame_unmodified_heap!(enc, entry_reach, pre_heap, loop_heap, resized_arrs, String[];
+                                    frame_arrs=true, frame_mems=false)
         end
     end
     if !written_any && !isempty(written_objs)
         w_mems = String[wo.kind === :arr ? "(select $(pre_heap.arr_mem) $(wo.expr))" : wo.expr for wo in written_objs]
-        for (a, _) in enc.arrays
-            a_mem = "(select $am $(a.expr))"
-            neq = _and_expr(["(not (= $a_mem $wm))" for wm in w_mems])
-            assume!(enc, "(and $entry_reach $neq)",
-                    "(= (select $dt $a_mem) (select $(pre_heap.data) $a_mem))")
-        end
-        for (m, _) in enc.memories
-            neq = _and_expr(["(not (= $(m.expr) $wm))" for wm in w_mems])
-            assume!(enc, "(and $entry_reach $neq)",
-                    "(= (select $dt $(m.expr)) (select $(pre_heap.data) $(m.expr)))")
-        end
+        _frame_unmodified_heap!(enc, entry_reach, pre_heap, loop_heap, String[], w_mems;
+                                frame_arrs=false, frame_mems=true)
     end
 
     phi_ids = Int[]

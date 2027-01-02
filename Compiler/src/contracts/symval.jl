@@ -5,12 +5,12 @@
 # immutable structs, and `MemoryRef`s.
 
 struct SymVal
-    kind::Symbol      # :int | :bool | :arr | :mem | :tuple | :struct | :memref | :unknown
+    kind::Symbol      # :int | :bool | :arr | :mem | :struct | :memref | :unknown
     expr::String
     bits::Int         # bit width for :int (8, 16, 32, 64), 0 otherwise
     is_unsigned::Bool # true for UInt8/UInt16/UInt32/UInt64 (domain [0, 2^bits-1])
     const_val::Union{Nothing, Int128}
-    eltype::Any       # element type for :arr/:mem/:memref; concrete DataType for :struct
+    eltype::Any       # element type for :arr/:mem/:memref; Tuple or concrete DataType for :struct
     ndims::Int        # for :arr (1, 2, ...), 0 otherwise
     fields::Union{Nothing, Vector{SymVal}}
     fnames::Union{Nothing, Vector{Symbol}}
@@ -23,7 +23,7 @@ sym_int(expr::String, bits::Int=64, cv::Union{Nothing, Int128}=nothing; is_unsig
 sym_bool(expr::String) = SymVal(:bool, expr, 0, false, nothing, nothing, 0, nothing, nothing, "", "")
 sym_arr(expr::String, @nospecialize(elT)=Any, nd::Int=1) = SymVal(:arr, expr, 0, false, nothing, elT, nd, nothing, nothing, "", "")
 sym_mem(expr::String, @nospecialize(elT)=Any) = SymVal(:mem, expr, 0, false, nothing, elT, 1, nothing, nothing, "", "")
-sym_tuple(fields::Vector{SymVal}) = SymVal(:tuple, "", 0, false, nothing, nothing, 0, fields, nothing, "", "")
+sym_tuple(fields::Vector{SymVal}) = SymVal(:struct, "", 0, false, nothing, Tuple, 0, fields, nothing, "", "")
 sym_struct(fields::Vector{SymVal}, fnames::Vector{Symbol}, @nospecialize(T)=Any) =
     SymVal(:struct, "", 0, false, nothing, T, 0, fields, fnames, "", "")
 sym_memref(mem::String, off::String, @nospecialize(elT)=Any) = SymVal(:memref, "", 0, false, nothing, elT, 0, nothing, nothing, mem, off)
@@ -113,15 +113,6 @@ function _sym_eq(a::SymVal, b::SymVal)
     elseif a.kind === :memref
         (!isempty(a.ref_mem) && !isempty(b.ref_mem) && !isempty(a.ref_off) && !isempty(b.ref_off)) || return nothing
         return "(and (= $(a.ref_mem) $(b.ref_mem)) (= $(a.ref_off) $(b.ref_off)))"
-    elseif a.kind === :tuple
-        (a.fields !== nothing && b.fields !== nothing && length(a.fields) == length(b.fields)) || return nothing
-        parts = String[]
-        for k in 1:length(a.fields)
-            eq = _sym_eq(a.fields[k], b.fields[k])
-            eq === nothing && return nothing
-            push!(parts, eq)
-        end
-        return _and_expr(parts)
     elseif a.kind === :struct
         (a.eltype !== Any && a.eltype === b.eltype &&
          a.fields !== nothing && b.fields !== nothing &&
@@ -155,23 +146,15 @@ function _sym_ite(c::String, a::SymVal, b::SymVal)
         (!isempty(a.ref_mem) && !isempty(b.ref_mem) && !isempty(a.ref_off) && !isempty(b.ref_off)) || return nothing
         return sym_memref("(ite $c $(a.ref_mem) $(b.ref_mem))", "(ite $c $(a.ref_off) $(b.ref_off))",
                           a.eltype === b.eltype ? a.eltype : Any)
-    elseif a.kind === :tuple
-        (a.fields !== nothing && b.fields !== nothing && length(a.fields) == length(b.fields)) || return nothing
-        flds = SymVal[]
-        for k in 1:length(a.fields)
-            fi = _sym_ite(c, a.fields[k], b.fields[k])
-            push!(flds, fi === nothing ? sym_unknown() : fi)
-        end
-        return sym_tuple(flds)
     elseif a.kind === :struct
         (a.eltype === b.eltype && a.fields !== nothing && b.fields !== nothing &&
-         a.fnames !== nothing && length(a.fields) == length(b.fields)) || return nothing
+         length(a.fields) == length(b.fields)) || return nothing
         flds = SymVal[]
         for k in 1:length(a.fields)
             fi = _sym_ite(c, a.fields[k], b.fields[k])
             push!(flds, fi === nothing ? sym_unknown() : fi)
         end
-        return sym_struct(flds, a.fnames, a.eltype)
+        return SymVal(:struct, "", 0, false, nothing, a.eltype, 0, flds, a.fnames, "", "")
     end
     return nothing
 end
@@ -192,7 +175,7 @@ function _sym_assert_eq!(enc, cond::String, dst::SymVal, src::SymVal)
         if !isempty(dst.ref_off) && !isempty(src.ref_off)
             z3_send!(enc.z3, "(assert (=> $cond (= $(dst.ref_off) $(src.ref_off))))")
         end
-    elseif (dst.kind === :tuple || dst.kind === :struct) &&
+    elseif dst.kind === :struct && dst.eltype === src.eltype &&
            dst.fields !== nothing && src.fields !== nothing &&
            length(dst.fields) == length(src.fields)
         for k in 1:length(dst.fields)
@@ -224,9 +207,9 @@ function _sym_phi_bind!(enc, mapping::Dict{String, String}, psv::SymVal,
             mapping[psv.ref_off] = (vsv !== nothing && vsv.kind === :memref && !isempty(vsv.ref_off)) ?
                                    vsv.ref_off : fresh_int!(enc, "undef_phio$pid", 64)
         end
-    elseif (psv.kind === :tuple || psv.kind === :struct) && psv.fields !== nothing
-        has_vf = vsv !== nothing && vsv.kind === psv.kind && vsv.fields !== nothing &&
-                 length(vsv.fields) == length(psv.fields)
+    elseif psv.kind === :struct && psv.fields !== nothing
+        has_vf = vsv !== nothing && vsv.kind === :struct && vsv.eltype === psv.eltype &&
+                 vsv.fields !== nothing && length(vsv.fields) == length(psv.fields)
         for k in 1:length(psv.fields)
             _sym_phi_bind!(enc, mapping, psv.fields[k], has_vf ? vsv.fields[k] : nothing, pid)
         end
@@ -237,7 +220,7 @@ end
 # Recursively collect directly reachable `:arr` and `:mem` handles from an
 # immutable `SymVal` (e.g. a `SubArray` wrapping a `Vector` or a `Tuple` of `Vector`s).
 # Returns `true` iff every field of `sv` is modeled (`:arr`, `:mem`, `:memref`, scalar,
-# or immutable `:tuple`/`:struct`); note nested mutable element types like `Vector{Vector{Int}}`
+# or immutable `:struct`/tuple); note nested mutable element types like `Vector{Vector{Int}}`
 # are still framed conservatively via `unknown_mutation` if inner containers are mutated.
 function _sym_collect_objs!(arrs::Vector{SymVal}, mems::Vector{SymVal}, sv::SymVal)
     if sv.kind === :arr
@@ -252,7 +235,7 @@ function _sym_collect_objs!(arrs::Vector{SymVal}, mems::Vector{SymVal}, sv::SymV
         return true
     elseif sv.kind === :int || sv.kind === :bool
         return true
-    elseif (sv.kind === :tuple || sv.kind === :struct) && sv.fields !== nothing
+    elseif sv.kind === :struct && sv.fields !== nothing
         ok = true
         for f in sv.fields
             ok &= _sym_collect_objs!(arrs, mems, f)
@@ -268,7 +251,7 @@ function _sym_collect_int64_exprs!(out::Vector{String}, sv::SymVal)
         push!(out, sv.expr)
     elseif sv.kind === :memref && !isempty(sv.ref_off)
         push!(out, sv.ref_off)
-    elseif (sv.kind === :tuple || sv.kind === :struct) && sv.fields !== nothing
+    elseif sv.kind === :struct && sv.fields !== nothing
         for f in sv.fields
             _sym_collect_int64_exprs!(out, f)
         end

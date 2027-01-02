@@ -3067,6 +3067,132 @@ end
         @test any(o -> o.status === :unknown,
                   verify(m_try_empty_report, (Vector{Int}, Int)).obligations)
 
+        # Contracted functor callee called from another function (positive & failing `@requires`)
+        struct MOffsetAdder
+            offset::Int
+        end
+        (a::MOffsetAdder)(x::Int) = x + a.offset
+        @contract (a::MOffsetAdder)(x::Int) begin
+            @requires a.offset >= 0 && x >= 0 && x <= 1000 && a.offset <= 1000
+            @ensures r -> r >= x
+        end
+        m_use_adder(a::MOffsetAdder, x::Int) = a(x)
+        @contract m_use_adder(a::MOffsetAdder, x::Int) begin
+            @requires a.offset >= 0 && a.offset <= 1000 && x >= 0 && x <= 1000
+            @ensures r -> r >= x
+        end
+        @test_verified m_use_adder(MOffsetAdder, Int)
+        m_use_adder_bad(a::MOffsetAdder, x::Int) = a(x)
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_use_adder_bad, (MOffsetAdder, Int)).obligations)
+
+        # Deferred callee `@requires` inside a loop (proved via Houdini + negative OOB + non-circularity)
+        @noinline function m_safe_get(v::Vector{Int}, i::Int)
+            return @inbounds v[i]
+        end
+        @contract m_safe_get(v::Vector{Int}, i::Int) begin
+            @requires 1 <= i <= length(v)
+            @ensures r -> r === v[i]
+        end
+        function m_sum_via_callee(v::Vector{Int})
+            s = 0
+            for i in 1:length(v)
+                s += m_safe_get(v, i)
+            end
+            return s
+        end
+        @test_verified m_sum_via_callee(Vector{Int})
+
+        function m_sum_via_callee_oob(v::Vector{Int})
+            s = 0
+            for i in 1:(length(v) + 1)
+                s += m_safe_get(v, i)
+            end
+            return s
+        end
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_sum_via_callee_oob, (Vector{Int},)).obligations)
+
+        # Non-circularity: callee `@ensures` guarded by its own `@requires` must never self-bootstrap
+        @noinline m_self_boot(x::Int) = x
+        @contract m_self_boot(x::Int) begin
+            @requires x > 0
+            @ensures x > 0
+        end
+        m_call_self_boot(x::Int) = m_self_boot(x)
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_call_self_boot, (Int,)).obligations)
+
+        # Soundness: later non-terminating `:nothrow` callee must not prove earlier `@requires` or `@inbounds`
+        @noinline function m_spin_unless(c::Bool)
+            while !c
+            end
+            return nothing
+        end
+        @axiom m_spin_unless(c::Bool) @ensures c
+        function m_late_spin_req(v::Vector{Int}, i::Int)
+            x = m_safe_get(v, i)
+            m_spin_unless(1 <= i <= length(v))
+            return x
+        end
+        @test any(o -> o.kind === :callee_requires && o.status === :failed,
+                  verify(m_late_spin_req, (Vector{Int}, Int)).obligations)
+        function m_late_spin_inbounds(v::Vector{Int}, i::Int)
+            x = @inbounds v[i]
+            m_spin_unless(1 <= i <= length(v))
+            return x
+        end
+        @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition,
+                  verify(m_late_spin_inbounds, (Vector{Int}, Int)).obligations)
+
+        # Soundness: later framed `@modifies w` call must not retroactively prove earlier `setfield!(v, :size, (n,))`
+        @noinline m_req_nonneg_len(v::Vector{Int}) = length(v)
+        @contract m_req_nonneg_len(v::Vector{Int}) @requires length(v) >= 0
+        @noinline m_touch_w!(w::Vector{Int}) = (push!(w, 1); nothing)
+        @contract m_touch_w!(w::Vector{Int}) @modifies w
+        function m_setfield_then_framed!(v::Vector{Int}, w::Vector{Int}, n::Int)
+            setfield!(v, :size, (n,))
+            s = m_req_nonneg_len(v)
+            m_touch_w!(w)
+            return s
+        end
+        let obls = verify(m_setfield_then_framed!, (Vector{Int}, Vector{Int}, Int)).obligations
+            @test any(o -> o.kind === :callee_requires && o.status === :failed, obls)
+            @test any(o -> o.kind === :boundscheck && o.status === :needs_precondition, obls)
+        end
+
+        # Soundness: memo key must include functor `self` type (`MPar{Int}` vs `MPar{UInt8}`)
+        struct MPar{T}
+            x::T
+        end
+        (p::MPar{T})(y::Int) where {T} = p.x isa Int ? y : y - 1
+        @contract (p::MPar{T})(y::Int) where {T} @ensures r -> r >= y
+        m_two_par(a::MPar{Int}, b::MPar{UInt8}, y::Int) = (a(y), b(y))
+        @contract m_two_par(a::MPar{Int}, b::MPar{UInt8}, y::Int) @ensures r -> r[2] >= y
+        @test any(o -> o.kind === :ensures && o.status === :failed,
+                  verify(m_two_par, (MPar{Int}, MPar{UInt8}, Int)).obligations)
+
+        # Soundness: violated `@requires` with `@modifies n` must not trust `@modifies` framing
+        @noinline m_bad_mod_scalar!(v::Vector{Int}, n::Int) = (v[1] = 99; nothing)
+        @axiom m_bad_mod_scalar!(v::Vector{Int}, n::Int) begin
+            @requires n > 0
+            @modifies n
+        end
+        function m_call_bad_mod_scalar!(v::Vector{Int}, n::Int)
+            m_bad_mod_scalar!(v, n)
+            return v[1]
+        end
+        @contract m_call_bad_mod_scalar!(v::Vector{Int}, n::Int) begin
+            @requires length(v) >= 1
+            @modifies()
+            @ensures r -> r === @old(v[1])
+        end
+        let obls = verify(m_call_bad_mod_scalar!, (Vector{Int}, Int)).obligations
+            @test any(o -> o.kind === :callee_requires && o.status === :failed, obls)
+            @test any(o -> o.kind === :ensures && o.status === :failed, obls)
+            @test any(o -> o.kind === :modifies && o.status === :failed, obls)
+        end
+
         # Concurrent multi-threaded verification safety (zero TLS / global mutable caches)
         tasks = [Threads.@spawn verify(m_hist!, (Vector{Int}, Vector{Int}, Int, Int)) for _ in 1:4]
         for t in tasks
